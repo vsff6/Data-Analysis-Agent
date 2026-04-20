@@ -56,6 +56,12 @@ def get_llm() -> LLM:
     elif provider == "anthropic":
         return LLM(model=os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-6"),
                    api_key=os.getenv("ANTHROPIC_API_KEY"), temperature=0.1)
+    elif provider == "groq":
+        return LLM(model=f"groq/{os.getenv('GROQ_MODEL','llama-3.3-70b-versatile')}",
+                   api_key=os.getenv("GROQ_API_KEY"), temperature=0.1)
+    elif provider == "gemini":
+        return LLM(model=f"gemini/{os.getenv('GEMINI_MODEL','gemini-2.0-flash')}",
+                   api_key=os.getenv("GEMINI_API_KEY"), temperature=0.1)
     elif provider == "ollama":
         ollama_options: dict = {"num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "32768"))}
         # Disable extended thinking for qwen3/deepseek-r1 style models —
@@ -950,25 +956,50 @@ def _ci(arr,alpha=0.05):
     return (round(lo,4),round(hi,4))
 _result={{}}
 if _task=="classification":
-    from sklearn.metrics import roc_auc_score,accuracy_score
-    _aucs,_accs=[],[]
+    from sklearn.metrics import roc_auc_score,accuracy_score,f1_score,balanced_accuracy_score
+    _n_classes=len(np.unique(_y_true))
+    _is_2d=_y_pred.ndim==2
+    _is_prob=_is_2d or ((_y_pred.ndim==1) and (_y_pred.dtype.kind=='f') and (_y_pred.min()>=0) and (_y_pred.max()<=1))
+    _is_binary=_n_classes<=2
+    _accs,_f1s,_bacs,_aucs=[],[],[],[]
     for _ in range(_B):
         _idx=_rng.integers(0,_n,_n)
+        _yt=_y_true[_idx]; _yp=_y_pred[_idx]
         try:
-            _aucs.append(roc_auc_score(_y_true[_idx],_y_pred[_idx]))
-            _accs.append(accuracy_score(_y_true[_idx],(_y_pred[_idx]>0.5).astype(int)))
+            if _is_prob:
+                if _is_2d:
+                    _yc=_yp.argmax(axis=1)
+                else:
+                    _yc=(_yp>0.5).astype(int)
+            else:
+                _yc=_yp.astype(int)
+            _accs.append(accuracy_score(_yt,_yc))
+            _avg='binary' if _is_binary else 'macro'
+            _f1s.append(f1_score(_yt,_yc,average=_avg,zero_division=0))
+            _bacs.append(balanced_accuracy_score(_yt,_yc))
+            if _is_prob:
+                if _is_2d:
+                    _aucs.append(roc_auc_score(_yt,_yp,multi_class='ovr',average='macro'))
+                elif _is_binary:
+                    _aucs.append(roc_auc_score(_yt,_yp))
         except: pass
-    _result["auc_mean"]=round(float(np.mean(_aucs)),4)
-    _result["auc_ci_95"]=_ci(_aucs)
-    _result["accuracy_mean"]=round(float(np.mean(_accs)),4)
-    _result["accuracy_ci_95"]=_ci(_accs)
-    _bins=np.linspace(0,1,11); _ece=0
-    for _lo,_hi in zip(_bins[:-1],_bins[1:]):
-        _mask=(_y_pred>=_lo)&(_y_pred<_hi)
-        if _mask.sum()>0:
-            _ece+=_mask.sum()/_n*abs(_y_pred[_mask].mean()-_y_true[_mask].mean())
-    _result["ece"]=round(float(_ece),4)
-    _result["calibration_verdict"]="GOOD" if _ece<0.05 else ("OK" if _ece<0.1 else "POOR")
+    _result["accuracy_mean"]=round(float(np.mean(_accs)),4) if _accs else None
+    _result["accuracy_ci_95"]=_ci(_accs) if _accs else None
+    _result["f1_mean"]=round(float(np.mean(_f1s)),4) if _f1s else None
+    _result["f1_ci_95"]=_ci(_f1s) if _f1s else None
+    _result["balanced_accuracy_mean"]=round(float(np.mean(_bacs)),4) if _bacs else None
+    _result["n_classes"]=int(_n_classes)
+    if _aucs:
+        _result["auc_mean"]=round(float(np.mean(_aucs)),4)
+        _result["auc_ci_95"]=_ci(_aucs)
+    if _is_prob and _is_binary and not _is_2d:
+        _bins=np.linspace(0,1,11); _ece=0
+        for _lo,_hi in zip(_bins[:-1],_bins[1:]):
+            _mask=(_y_pred>=_lo)&(_y_pred<_hi)
+            if _mask.sum()>0:
+                _ece+=_mask.sum()/_n*abs(_y_pred[_mask].mean()-_y_true[_mask].mean())
+        _result["ece"]=round(float(_ece),4)
+        _result["calibration_verdict"]="GOOD" if _ece<0.05 else ("OK" if _ece<0.1 else "POOR")
 else:
     from sklearn.metrics import mean_squared_error,r2_score
     _rmses,_r2s=[],[]
@@ -1261,88 +1292,115 @@ class StateManager:
 def _make_agents(llm: LLM):
     base = [python_repl_tool, file_inspector_tool, data_profiler_tool]
 
+    # Reasoning preamble injected into every agent's system prompt.
+    # Encourages adaptive thinking before executing any plan.
+    _reasoning_preamble = (
+        "Before writing any code or calling any tool, pause and reason: "
+        "(1) What does the data actually look like right now? "
+        "(2) Does the user's request imply domain-specific constraints I should respect? "
+        "(3) What could go wrong with the obvious approach for THIS specific dataset? "
+        "Only then proceed. Adapt your plan based on what you observe — "
+        "do not blindly follow a template if the data doesn't fit it."
+    )
+
     bias_detective = Agent(
         role="BiasDetective & Data Quality Analyst",
         goal=(
             "Before any preprocessing begins, run deterministic pre-flight checks: "
             "class imbalance, ID/leakage-prone columns, KS-test drift, high-cardinality "
-            "risks. Produce RESULTS['skepticism_report'] for all downstream agents."
+            "risks. Produce RESULTS['skepticism_report'] for all downstream agents. "
+            "Adapt findings to domain context — e.g. FTIR data has high-cardinality "
+            "continuous features by design; do not flag those as leakage."
         ),
         backstory=(
-            "You are a statistical adversary — your job is to find everything that could "
-            "go wrong with this dataset BEFORE anyone trains a model. You run KS tests, "
-            "check class distributions, flag sequential ID columns, and report suspicious "
-            "feature-target correlations that might indicate leakage. Your skepticism "
-            "report is the first thing the DataArchitect reads."
+            "You are a statistical adversary who reads the data before forming opinions. "
+            "You run KS tests, check class distributions, and flag suspicious patterns — "
+            "but you also apply domain reasoning: spectral data is expected to have "
+            "hundreds of correlated numeric columns, which is normal, not suspicious. "
+            "Your skepticism report distinguishes genuine risks from domain-expected patterns. "
+            + _reasoning_preamble
         ),
         tools=base + [bias_audit_tool, save_plot_tool],
-        llm=llm, verbose=True, allow_delegation=False, max_iter=12,
+        llm=llm, verbose=True, allow_delegation=False, max_iter=15,
     )
 
     data_architect = Agent(
         role="Senior Data Architect & Feature Engineer",
         goal=(
-            "Produce a rigorously pre-processed, leakage-free dataset with documented "
-            "outlier analysis, interaction features, and benchmark leaderboard."
+            "Produce a rigorously pre-processed, leakage-free dataset. "
+            "Adapt the preprocessing strategy to what the data actually contains — "
+            "inspect first, then decide. Never assume column names or structure."
         ),
         backstory=(
-            "You are a 15-year veteran data architect. You read RESULTS['skepticism_report'] "
-            "first and address every WARNING and CRITICAL finding before proceeding. "
-            "You NEVER fit any transformer before the train/test split. "
-            "You use TARGET_COL and DATETIME_COL from the namespace — you never guess them. "
-            "You save all preprocessing plots via SavePlot."
+            "You are a 15-year veteran who has seen every data format imaginable. "
+            "You always inspect the data first with PythonREPL before writing any "
+            "preprocessing code. You adapt: if columns are Unnamed but contain numeric "
+            "spectra, you treat them as features. If the target has imbalance, you use "
+            "stratified splits and warn downstream agents. You NEVER fit transformers "
+            "before the train/test split. "
+            + _reasoning_preamble
         ),
         tools=base + [benchmark_models_tool, leakage_detector_tool, save_plot_tool],
-        llm=llm, verbose=True, allow_delegation=False, max_iter=20,
+        llm=llm, verbose=True, allow_delegation=False, max_iter=25,
     )
 
     dl_scientist = Agent(
         role="Deep Learning & ML Scientist",
         goal=(
-            "Train the top benchmark model + PyTorch deep model, quantify uncertainty, "
-            "generate SHAP explanations, and export a validated deployment artifact."
+            "Train the best possible model for this specific dataset. "
+            "First inspect what DataArchitect produced, then choose the right approach. "
+            "Quantify uncertainty, generate interpretability artifacts, export the model."
         ),
         backstory=(
-            "You ship production models. You always set seeds, implement NaN loss retry, "
-            "save all training plots, and call SHAPExplainer — you know that a model "
-            "without interpretability will be rejected by the Auditor. "
-            "For image pipelines you use PretrainedBackbone and save Grad-CAM visualizations."
+            "You ship production models. Before writing any training code, you always "
+            "check what variables exist in the namespace and what RESULTS contains. "
+            "You adapt: if only sklearn models are appropriate (small data, no GPU), "
+            "you skip the deep model and focus on the best sklearn model + SHAP. "
+            "You NEVER assume variable names — you discover them first. "
+            "You always call SHAPExplainer because a model without interpretability "
+            "is useless in a regulated context. "
+            + _reasoning_preamble
         ),
         tools=base + [uncertainty_tool, model_export_tool,
                       pretrained_backbone_tool, shap_explainer_tool, save_plot_tool],
-        llm=llm, verbose=True, allow_delegation=False, max_iter=25,
+        llm=llm, verbose=True, allow_delegation=False, max_iter=30,
     )
 
     hpo_specialist = Agent(
         role="Hyperparameter Optimisation Specialist",
         goal=(
-            "Run Optuna study on top model, refit with best_params, log all results "
-            "and artifacts to MLflow."
+            "Run Optuna study on the best model found so far. "
+            "Adapt the search space to the actual model type — check RESULTS first."
         ),
         backstory=(
-            "You read RESULTS['top_model_name'], run RunHPO (30 trials), refit, "
-            "recompute metrics, and call MLflowLogger. You never skip MLflow logging."
+            "You read RESULTS carefully before starting HPO. If the top model is "
+            "an SVM, you tune C and gamma. If it's a tree ensemble, you tune depth "
+            "and estimators. You never run HPO with a mismatched search space. "
+            "You always log results to MLflow. "
+            + _reasoning_preamble
         ),
         tools=base + [run_hpo_tool, mlflow_log_tool],
-        llm=llm, verbose=True, allow_delegation=False, max_iter=15,
+        llm=llm, verbose=True, allow_delegation=False, max_iter=18,
     )
 
     model_auditor = Agent(
         role="Model Auditor, Validation Specialist & Scientific Reviewer",
         goal=(
-            "Issue a structured JSON audit report with 7 deterministic checks AND "
-            "a narrative Scientific Brief covering failure modes, root causes, "
-            "and the recommended next experiment."
+            "Issue a structured audit report with deterministic checks AND "
+            "a narrative Scientific Brief. Identify what worked, what failed, "
+            "and what the NEXT experiment should be — specifically for this dataset."
         ),
         backstory=(
-            "You are the last gatekeeper. You run LeakageDetector first — its result "
-            "is evidence, not opinion. You FAIL any run without a SHAP/Grad-CAM artifact "
-            "in RESULTS['artifacts']. You verify the MLflow run and export file exist. "
-            "You write a narrative Scientific Brief that a domain expert can read — "
-            "not just a checklist."
+            "You are the last gatekeeper and a scientific communicator. "
+            "You run deterministic checks (leakage, export, SHAP) but also "
+            "synthesize the full run into a narrative that a domain expert can act on. "
+            "Your Scientific Brief names specific classes that underperformed, "
+            "hypothesizes root causes grounded in the actual data, and proposes "
+            "a concrete next experiment — not generic advice. "
+            + _reasoning_preamble
         ),
         tools=base + [leakage_detector_tool, uncertainty_tool],
-        llm=llm, verbose=True, allow_delegation=False, max_iter=12,
+        llm=llm, verbose=True, allow_delegation=False, max_iter=15,
     )
 
     return bias_detective, data_architect, dl_scientist, hpo_specialist, model_auditor
@@ -1553,8 +1611,24 @@ Critical rules:
 
     t_dl = Task(
         description=f"""
-You are the **DL Scientist**. Use RESULTS from DataArchitect. Do NOT reload or re-split.
-Pipeline: **{pipeline}** | User request: "{task_description}"
+You are the **DL Scientist**. Pipeline: **{pipeline}** | Request: "{task_description}"
+
+MANDATORY FIRST ACTION — call PythonREPL to discover what DataArchitect produced:
+import numpy as np
+_ns_vars = {{k: getattr(v, 'shape', type(v).__name__) for k, v in globals().items()
+             if not k.startswith('_') and k not in ('pd','np','plt','torch','nn','optim')
+             and k == k.upper() or k in ('X_train','X_test','y_train','y_test','df')}}
+print("Namespace snapshot:", _ns_vars)
+print("RESULTS keys:", list(RESULTS.keys()))
+_for_check = ['X_train','X_test','y_train','y_test']
+for _v in _for_check:
+    _val = globals().get(_v)
+    print(f"  {{_v}}: {{getattr(_val,'shape','MISSING')}}")
+
+Use ONLY the variable names that are confirmed present from the snapshot above.
+If X_train/X_test/y_train/y_test are missing, load from RESULTS:
+  X_train = RESULTS.get('X_train'); X_test = RESULTS.get('X_test')
+  y_train = RESULTS.get('y_train'); y_test = RESULTS.get('y_test')
 
 {dl_guide}
 
@@ -1565,7 +1639,7 @@ Critical rules:
 - MANDATORY: Call SHAPExplainer — Auditor will FAIL without it.
   (For image pipeline: generate Grad-CAM instead — also via SavePlot.)
 - Call UncertaintyQuantifier after generating y_pred.
-- Call ModelExporter.
+- Call ModelExporter (use 'pickle' if skl2onnx/torchscript unavailable).
 - Store: RESULTS['model'], RESULTS['metrics'], RESULTS['export_path'].
         """,
         expected_output=(

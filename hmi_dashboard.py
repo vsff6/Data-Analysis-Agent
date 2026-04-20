@@ -81,6 +81,14 @@ def _set_llm_env(provider: str, model: str, api_key: str, base_url: str) -> None
         if api_key.strip():
             os.environ["ANTHROPIC_API_KEY"] = api_key.strip()
         os.environ["ANTHROPIC_MODEL"] = model.strip() or "claude-sonnet-4-6"
+    elif provider.lower() == "groq":
+        if api_key.strip():
+            os.environ["GROQ_API_KEY"] = api_key.strip()
+        os.environ["GROQ_MODEL"] = model.strip() or "llama-3.3-70b-versatile"
+    elif provider.lower() == "gemini":
+        if api_key.strip():
+            os.environ["GEMINI_API_KEY"] = api_key.strip()
+        os.environ["GEMINI_MODEL"] = model.strip() or "gemini-2.0-flash"
     elif provider.lower() == "ollama":
         os.environ["OLLAMA_BASE_URL"] = base_url.strip() or "http://localhost:11434"
         os.environ["OLLAMA_MODEL"] = model.strip() or "llama3"
@@ -327,11 +335,11 @@ def build_ui() -> gr.Blocks:
                         with gr.Group():
                             gr.Markdown("### LLM Provider")
                             llm_provider = gr.Dropdown(
-                                choices=["OpenAI", "Anthropic", "Ollama"],
+                                choices=["OpenAI", "Anthropic", "Groq", "Gemini", "Ollama"],
                                 value="OpenAI", label="Provider")
                             llm_model = gr.Textbox(
                                 label="Model", value="gpt-4o",
-                                placeholder="gpt-4o / claude-sonnet-4-6 / llama3")
+                                placeholder="gpt-4o / claude-sonnet-4-6 / llama-3.3-70b-versatile / gemini-2.0-flash / llama3")
                             api_key_in = gr.Textbox(
                                 label="API Key",
                                 placeholder="sk-…  (blank for Ollama)", type="password")
