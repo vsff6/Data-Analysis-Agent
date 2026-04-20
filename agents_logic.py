@@ -1354,19 +1354,32 @@ def _build_tasks(
 
     t_bias = Task(
         description=f"""
-You are the **BiasDetective**. Run pre-flight quality checks on the RAW data
-BEFORE any preprocessing. File: `{file_path}`
-User request: "{task_description}"
+You are the **BiasDetective**. Run pre-flight quality checks on the RAW data.
 
-Steps:
-1. Call FileInspector on `{file_path}`.
-2. Load the raw dataset into a DataFrame named `df` via PythonREPL.
-   Use TARGET_COL from namespace (do not override).
-3. Call BiasAudit('df').
-4. If class_distribution shows severe imbalance, save a class distribution plot
-   via SavePlot('class_distribution').
-5. Print RESULTS['skepticism_report'] summary.
-6. List all WARNINGs and CRITICALs clearly for the DataArchitect to address.
+THE DATA FILE IS LOCATED AT THIS EXACT PATH: {file_path}
+User request: "{task_description}"
+Target column: "{target_col or '(check TARGET_COL in namespace)'}"
+
+YOU MUST USE TOOLS. Do NOT write a Final Answer without calling tools first.
+
+STEP 1 — MANDATORY FIRST ACTION. Call the FileInspector tool right now:
+  Action: FileInspector
+  Action Input: {file_path}
+
+STEP 2 — Load the data. Call PythonREPL with this code:
+  import pandas as pd
+  df = pd.read_csv(r"{file_path}", index_col=0) if r"{file_path}".endswith('.csv') else pd.read_excel(r"{file_path}", index_col=0)
+  try:
+      df.columns = df.columns.astype(float)
+  except (ValueError, TypeError):
+      pass
+  print(f"Loaded: {{df.shape}} | columns: {{list(df.columns[:5])}} | TARGET_COL={{TARGET_COL}}")
+
+STEP 3 — Call BiasAudit with input: df
+
+STEP 4 — If class imbalance is severe, call SavePlot with input: class_distribution
+
+STEP 5 — Print RESULTS['skepticism_report'] summary and list all WARNINGs/CRITICALs.
         """,
         expected_output=(
             "RESULTS['skepticism_report'] populated. "
@@ -1377,11 +1390,28 @@ Steps:
 
     t_arch = Task(
         description=f"""
-You are the **Data Architect**. First read RESULTS['skepticism_report'] and
-address every CRITICAL and WARNING finding before proceeding.
+You are the **Data Architect**.
 
-Data file: `{file_path}` | User request: "{task_description}"
+THE DATA FILE IS LOCATED AT THIS EXACT PATH: {file_path}
+User request: "{task_description}"
+Target column (TARGET_COL): "{target_col or '(check namespace)'}"
 Pipeline: **{pipeline}**
+
+YOU MUST USE TOOLS. Do NOT write a Final Answer without calling tools first.
+
+MANDATORY FIRST ACTION — call PythonREPL to verify the data is loaded:
+  Action: PythonREPL
+  Action Input:
+    import pandas as pd
+    if 'df' not in dir() or df is None:
+        df = pd.read_csv(r"{file_path}", index_col=0) if r"{file_path}".endswith('.csv') else pd.read_excel(r"{file_path}", index_col=0)
+        try:
+            df.columns = df.columns.astype(float)
+        except (ValueError, TypeError):
+            pass
+    print(f"df shape: {{df.shape}} | TARGET_COL={{TARGET_COL}} | columns sample: {{list(df.columns[:5])}}")
+
+Then follow the pipeline guide below:
 
 {guide}
 
@@ -1569,6 +1599,18 @@ def run_analysis(
           leaderboard, uncertainty, hpo_params, hpo_value, export_path, zip_path
     """
     global _REPL_NS
+
+    # Early validation — fail fast if file is missing
+    if not Path(file_path).exists():
+        return {
+            "run_id": "aborted",
+            "pipeline": "unknown",
+            "thoughts": f"# Aborted — File Not Found\n\nPath: `{file_path}`\n\nCheck that the file was uploaded correctly.",
+            "audit_log": f"File not found: {file_path}",
+            "log_file": "", "artifacts": [], "leaderboard": [],
+            "uncertainty": {}, "hpo_params": {}, "hpo_value": None,
+            "export_path": "", "zip_path": "",
+        }
 
     # Reset namespace for this run
     _REPL_NS = _init_namespace(file_path, target_col, datetime_col)
