@@ -1089,18 +1089,19 @@ _PIPELINE_GUIDE: dict[str, str] = {
 
    ```python
    df = pd.read_csv(DATA_PATH, index_col=0)
-   # If columns are numeric wavenumber strings, cast them:
+   # Drop all-NaN trailing columns (instrument exports often have hundreds)
+   df = df.dropna(axis=1, how='all')
+   df = df.drop(columns=[c for c in df.columns if str(c).startswith('Unnamed') and df[c].isna().all()], errors='ignore')
+   # Cast column names to float (wavenumber axis)
    try:
        df.columns = df.columns.astype(float)
    except (ValueError, TypeError):
-       pass  # columns are sample IDs or labels — may need transpose
-   # If rows>>cols, the matrix may be transposed (wavenumbers as rows):
-   # Heuristic: if n_cols < 20 and n_rows > 200, try df = df.T
-   print(f"Shape after load: {df.shape} | columns sample: {list(df.columns[:5])}")
+       pass
+   print(f"Shape after cleanup: {df.shape} | columns sample: {list(df.columns[:5])}")
    ```
    After loading, separate spectrum columns from the TARGET_COL:
    ```python
-   spec_cols = [c for c in df.columns if c != TARGET_COL]
+   spec_cols = [c for c in df.columns if str(c) != TARGET_COL]
    X_raw = df[spec_cols].values.astype(float)
    y = df[TARGET_COL].values
    print(f"Spectral matrix: {X_raw.shape} | Target distribution: {pd.Series(y).value_counts().to_dict()}")
@@ -1345,6 +1346,94 @@ def _make_agents(llm: LLM):
 # SECTION 9 — TASK FACTORY  (5 sequential tasks)
 # ═════════════════════════════════════════════════════════════════════════════
 
+def _preflight_context(file_path: str, target_col: str) -> str:
+    """
+    Run file inspection and a sample data load BEFORE the crew starts.
+    Returns a pre-computed context block to embed in task descriptions,
+    so agents don't need to call FileInspector themselves.
+    """
+    lines = [f"=== PRE-COMPUTED DATA CONTEXT (do not re-inspect) ==="]
+    lines.append(f"File path (absolute): {Path(file_path).resolve()}")
+    lines.append(f"File exists: {Path(file_path).exists()}")
+    lines.append(f"Target column: {target_col!r}")
+
+    try:
+        ext = Path(file_path).suffix.lower()
+        if ext == ".csv":
+            df_head = pd.read_csv(file_path, index_col=0, nrows=5)
+        elif ext in (".xlsx", ".xls"):
+            df_head = pd.read_excel(file_path, index_col=0, nrows=5)
+        else:
+            for sep in (",", ";", "\t"):
+                try:
+                    df_head = pd.read_csv(file_path, sep=sep, index_col=0, nrows=5)
+                    if len(df_head.columns) > 1:
+                        break
+                except Exception:
+                    continue
+
+        # Drop trailing empty columns (all-NaN) — instrument files often have hundreds of these
+        n_cols_raw = len(df_head.columns)
+        df_head = df_head.dropna(axis=1, how="all")
+        # Also drop columns whose name starts with "Unnamed" AND are all empty
+        unnamed_empty = [c for c in df_head.columns
+                         if str(c).startswith("Unnamed") and df_head[c].isna().all()]
+        df_head = df_head.drop(columns=unnamed_empty)
+        n_cols_dropped = n_cols_raw - len(df_head.columns)
+
+        # Try to cast columns to float (wavenumber axis)
+        try:
+            df_head.columns = df_head.columns.astype(float)
+            col_type = "numeric (wavenumbers)"
+        except (ValueError, TypeError):
+            col_type = "string labels"
+
+        # Count total rows
+        if ext == ".csv":
+            n_rows = sum(1 for _ in open(file_path)) - 1
+        else:
+            n_rows = len(pd.read_excel(file_path, usecols=[0]))
+
+        lines.append(f"Shape after cleanup: ({n_rows}, {len(df_head.columns)})  [{n_cols_dropped} empty trailing columns dropped]")
+        lines.append(f"Column type: {col_type}")
+        lines.append(f"First 5 columns: {list(df_head.columns[:5])}")
+        lines.append(f"Last 5 columns: {list(df_head.columns[-5:])}")
+        lines.append(f"Index sample: {list(df_head.index[:5])}")
+
+        # Locate target column
+        target_lower = target_col.lower() if target_col else ""
+        col_lower_map = {str(c).lower(): c for c in df_head.columns}
+        if target_col and target_col in df_head.columns:
+            lines.append(f"Target '{target_col}': FOUND in columns (with index_col=0).")
+            load_note = f"pd.read_csv(fp, index_col=0)  # target is a column"
+        elif target_lower in col_lower_map:
+            actual = col_lower_map[target_lower]
+            lines.append(f"Target '{target_col}': FOUND as '{actual}' (case mismatch — use '{actual}').")
+            load_note = f"pd.read_csv(fp, index_col=0)  # use TARGET_COL='{actual}'"
+        elif target_col:
+            df_check = pd.read_csv(file_path, nrows=3) if ext == ".csv" else pd.read_excel(file_path, nrows=3)
+            check_lower = {c.lower(): c for c in df_check.columns}
+            if target_lower in check_lower:
+                actual = check_lower[target_lower]
+                lines.append(f"Target '{target_col}': found as '{actual}' WITHOUT index_col=0. Load WITHOUT index_col=0.")
+                load_note = f"pd.read_csv(fp)  # NO index_col — target is a regular column"
+            else:
+                lines.append(f"WARNING: Target '{target_col}' NOT found. Available cols: {list(df_head.columns[:10])}")
+                load_note = "pd.read_csv(fp, index_col=0)"
+        else:
+            load_note = "pd.read_csv(fp, index_col=0)"
+
+        lines.append(f"Recommended load command: {load_note}")
+        lines.append(f"Sample data (5 rows x 5 cols):\n{df_head.iloc[:5, :5].to_string()}")
+    except Exception as e:
+        lines.append(f"Pre-inspection error: {e}")
+        load_note = "pd.read_csv(fp, index_col=0)"
+        n_cols_dropped = 0
+
+    lines.append("=== END PRE-COMPUTED CONTEXT ===")
+    return "\n".join(lines)
+
+
 def _build_tasks(
     bias_detective, data_architect, dl_scientist, hpo_specialist, model_auditor,
     file_path: str, task_description: str, pipeline: str, run_id: str,
@@ -1352,35 +1441,33 @@ def _build_tasks(
 ) -> list[Task]:
 
     guide = _PIPELINE_GUIDE[pipeline]
+    ctx = _preflight_context(file_path, target_col)
 
     t_bias = Task(
         description=f"""
-You are the **BiasDetective**. Run pre-flight quality checks on the RAW data.
+You are the **BiasDetective**. Run pre-flight quality checks on the dataset below.
 
-THE DATA FILE IS LOCATED AT THIS EXACT PATH: {file_path}
 User request: "{task_description}"
-Target column: "{target_col or '(check TARGET_COL in namespace)'}"
 
-YOU MUST USE TOOLS. Do NOT write a Final Answer without calling tools first.
+{ctx}
 
-STEP 1 — MANDATORY FIRST ACTION. Call the FileInspector tool right now:
-  Action: FileInspector
-  Action Input: {file_path}
+The data is already described above. Your job is to run bias checks using the PythonREPL tool.
 
-STEP 2 — Load the data. Call PythonREPL with this code:
-  import pandas as pd
-  df = pd.read_csv(r"{file_path}", index_col=0) if r"{file_path}".endswith('.csv') else pd.read_excel(r"{file_path}", index_col=0)
-  try:
-      df.columns = df.columns.astype(float)
-  except (ValueError, TypeError):
-      pass
-  print(f"Loaded: {{df.shape}} | columns: {{list(df.columns[:5])}} | TARGET_COL={{TARGET_COL}}")
+STEP 1 — Load the data and run BiasAudit. Use PythonREPL with this exact code:
+import pandas as pd
+fp = r"{Path(file_path).resolve()}"
+df = pd.read_csv(fp, index_col=0) if fp.endswith('.csv') else pd.read_excel(fp, index_col=0)
+df = df.dropna(axis=1, how='all')
+df = df.drop(columns=[c for c in df.columns if str(c).startswith('Unnamed') and df[c].isna().all()], errors='ignore')
+try:
+    df.columns = df.columns.astype(float)
+except (ValueError, TypeError):
+    pass
+print(f"Loaded df: {{df.shape}} | TARGET_COL={{TARGET_COL}} | spec cols: {{len([c for c in df.columns if c != TARGET_COL])}}")
 
-STEP 3 — Call BiasAudit with input: df
+STEP 2 — Call BiasAudit tool with input: df
 
-STEP 4 — If class imbalance is severe, call SavePlot with input: class_distribution
-
-STEP 5 — Print RESULTS['skepticism_report'] summary and list all WARNINGs/CRITICALs.
+STEP 3 — Print RESULTS['skepticism_report'] and list all WARNINGs and CRITICALs.
         """,
         expected_output=(
             "RESULTS['skepticism_report'] populated. "
@@ -1392,25 +1479,23 @@ STEP 5 — Print RESULTS['skepticism_report'] summary and list all WARNINGs/CRIT
     t_arch = Task(
         description=f"""
 You are the **Data Architect**.
-
-THE DATA FILE IS LOCATED AT THIS EXACT PATH: {file_path}
 User request: "{task_description}"
-Target column (TARGET_COL): "{target_col or '(check namespace)'}"
 Pipeline: **{pipeline}**
 
-YOU MUST USE TOOLS. Do NOT write a Final Answer without calling tools first.
+{ctx}
 
-MANDATORY FIRST ACTION — call PythonREPL to verify the data is loaded:
-  Action: PythonREPL
-  Action Input:
-    import pandas as pd
-    if 'df' not in dir() or df is None:
-        df = pd.read_csv(r"{file_path}", index_col=0) if r"{file_path}".endswith('.csv') else pd.read_excel(r"{file_path}", index_col=0)
-        try:
-            df.columns = df.columns.astype(float)
-        except (ValueError, TypeError):
-            pass
-    print(f"df shape: {{df.shape}} | TARGET_COL={{TARGET_COL}} | columns sample: {{list(df.columns[:5])}}")
+The data is already described above. Load it using PythonREPL before doing anything else:
+import pandas as pd
+fp = r"{Path(file_path).resolve()}"
+df = pd.read_csv(fp, index_col=0) if fp.endswith('.csv') else pd.read_excel(fp, index_col=0)
+df = df.dropna(axis=1, how='all')
+df = df.drop(columns=[c for c in df.columns if str(c).startswith('Unnamed') and df[c].isna().all()], errors='ignore')
+try:
+    df.columns = df.columns.astype(float)
+except (ValueError, TypeError):
+    pass
+spec_cols = [c for c in df.columns if str(c) != TARGET_COL]
+print(f"df: {{df.shape}} | TARGET_COL={{TARGET_COL}} | spectral cols: {{len(spec_cols)}}")
 
 Then follow the pipeline guide below:
 
