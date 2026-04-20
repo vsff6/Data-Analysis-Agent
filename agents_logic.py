@@ -59,7 +59,8 @@ def get_llm() -> LLM:
     elif provider == "ollama":
         return LLM(model=f"ollama/{os.getenv('OLLAMA_MODEL','llama3')}",
                    base_url=os.getenv("OLLAMA_BASE_URL","http://localhost:11434"),
-                   temperature=0.1)
+                   temperature=0.1,
+                   num_ctx=int(os.getenv("OLLAMA_NUM_CTX", "65536")))
     raise ValueError(f"Unknown LLM_PROVIDER: {provider}")
 
 
@@ -1434,13 +1435,39 @@ def _preflight_context(file_path: str, target_col: str) -> str:
     return "\n".join(lines)
 
 
+def _extract_guide_section(pipeline: str, agent: str) -> str:
+    """
+    Extract only the relevant section of the pipeline guide for a given agent.
+    agent: 'architect' | 'scientist'
+    Prevents bloating task descriptions with irrelevant instructions.
+    """
+    full = _PIPELINE_GUIDE.get(pipeline, "")
+    # Split on agent headers
+    arch_marker = "**DataArchitect:**"
+    sci_marker = "**DLScientist:**"
+    if agent == "architect":
+        start = full.find(arch_marker)
+        end = full.find(sci_marker)
+        if start == -1:
+            return full
+        section = full[start:end if end != -1 else len(full)]
+        return section.strip()
+    elif agent == "scientist":
+        start = full.find(sci_marker)
+        if start == -1:
+            return full
+        return full[start:].strip()
+    return full
+
+
 def _build_tasks(
     bias_detective, data_architect, dl_scientist, hpo_specialist, model_auditor,
     file_path: str, task_description: str, pipeline: str, run_id: str,
     target_col: str = "", datetime_col: str = "",
 ) -> list[Task]:
 
-    guide = _PIPELINE_GUIDE[pipeline]
+    arch_guide = _extract_guide_section(pipeline, "architect")
+    dl_guide = _extract_guide_section(pipeline, "scientist")
     ctx = _preflight_context(file_path, target_col)
 
     t_bias = Task(
@@ -1499,7 +1526,7 @@ print(f"df: {{df.shape}} | TARGET_COL={{TARGET_COL}} | spectral cols: {{len(spec
 
 Then follow the pipeline guide below:
 
-{guide}
+{arch_guide}
 
 Critical rules:
 - TARGET_COL and DATETIME_COL are in the namespace. Use them. Never override.
@@ -1524,7 +1551,7 @@ Critical rules:
 You are the **DL Scientist**. Use RESULTS from DataArchitect. Do NOT reload or re-split.
 Pipeline: **{pipeline}** | User request: "{task_description}"
 
-{guide}
+{dl_guide}
 
 Critical rules:
 - torch.manual_seed(42) and np.random.seed(42) before anything.
