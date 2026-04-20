@@ -57,10 +57,15 @@ def get_llm() -> LLM:
         return LLM(model=os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-6"),
                    api_key=os.getenv("ANTHROPIC_API_KEY"), temperature=0.1)
     elif provider == "ollama":
+        ollama_options: dict = {"num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "32768"))}
+        # Disable extended thinking for qwen3/deepseek-r1 style models —
+        # their <think> blocks are stripped by CrewAI, leaving an empty response.
+        if os.getenv("OLLAMA_THINKING", "false").lower() != "true":
+            ollama_options["think"] = False
         return LLM(model=f"ollama/{os.getenv('OLLAMA_MODEL','llama3')}",
                    base_url=os.getenv("OLLAMA_BASE_URL","http://localhost:11434"),
                    temperature=0.1,
-                   extra_body={"options": {"num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "65536"))}})
+                   extra_body={"options": ollama_options})
     raise ValueError(f"Unknown LLM_PROVIDER: {provider}")
 
 
