@@ -1819,6 +1819,23 @@ def run_analysis(
 
     results_ns = _REPL_NS.get("RESULTS", {})
     artifacts = results_ns.get("artifacts", [])
+
+    # Fallback export: if agent skipped ModelExporter but model exists in namespace
+    export_exists = any(Path(f"model_export{ext}").exists()
+                        for ext in (".onnx", ".pt", ".pkl"))
+    if not export_exists and results_ns.get("model") is not None:
+        try:
+            import pickle
+            with open("model_export.pkl", "wb") as _f:
+                pickle.dump(results_ns["model"], _f)
+            results_ns["export_path"] = "model_export.pkl"
+            msg = "[AUTO-EXPORT] Agent skipped ModelExporter — model saved as model_export.pkl"
+            chunks.append(f"\n\n{msg}")
+            if step_callback:
+                step_callback(msg)
+        except Exception as _e:
+            pass
+
     log_file = state.save(pipeline, task_description, final_output, artifacts)
     zip_path = create_report_zip(state.run_id, final_output)
 
