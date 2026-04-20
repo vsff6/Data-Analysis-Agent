@@ -60,7 +60,7 @@ def get_llm() -> LLM:
         return LLM(model=f"ollama/{os.getenv('OLLAMA_MODEL','llama3')}",
                    base_url=os.getenv("OLLAMA_BASE_URL","http://localhost:11434"),
                    temperature=0.1,
-                   num_ctx=int(os.getenv("OLLAMA_NUM_CTX", "65536")))
+                   extra_body={"options": {"num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "65536"))}})
     raise ValueError(f"Unknown LLM_PROVIDER: {provider}")
 
 
