@@ -381,12 +381,42 @@ def file_inspector_tool(file_path: str) -> str:
                     f"| Size(WxH):{img.size} | Array:{arr.shape} "
                     f"| PixelRange:[{arr.min()},{arr.max()}] "
                     f"| FileSize:{path.stat().st_size/1024:.1f}KB")
+        unnamed_note = ""
         if ext == ".csv":
             df = pd.read_csv(file_path, nrows=5)
             n_rows = sum(1 for _ in open(file_path)) - 1
+            # Auto-fix: spectral files often have no header for the index column
+            if df.columns[0] == "Unnamed: 0" or all(
+                str(c).startswith("Unnamed:") for c in df.columns[:3]
+            ):
+                df_try = pd.read_csv(file_path, index_col=0, nrows=5)
+                unnamed_remaining = sum(1 for c in df_try.columns if str(c).startswith("Unnamed:"))
+                if unnamed_remaining < sum(1 for c in df.columns if str(c).startswith("Unnamed:")):
+                    df = df_try
+                    unnamed_note = (
+                        "\n[AUTO-FIX] Detected index column with no header. "
+                        "Re-read with index_col=0. "
+                        "Load data with: pd.read_csv(DATA_PATH, index_col=0)\n"
+                        "If columns are numeric wavenumbers, cast with: "
+                        "df.columns = df.columns.astype(float)"
+                    )
+                else:
+                    unnamed_note = (
+                        "\n[WARNING] Columns named 'Unnamed: N' detected. "
+                        "This file may be transposed or missing a header row. "
+                        "Try: pd.read_csv(DATA_PATH, index_col=0) "
+                        "or pd.read_csv(DATA_PATH, header=None)"
+                    )
         elif ext in (".xlsx", ".xls"):
             df = pd.read_excel(file_path, nrows=5)
             n_rows = len(pd.read_excel(file_path, usecols=[0]))
+            if df.columns[0] == "Unnamed: 0":
+                df_try = pd.read_excel(file_path, index_col=0, nrows=5)
+                df = df_try
+                unnamed_note = (
+                    "\n[AUTO-FIX] Re-read with index_col=0. "
+                    "Load with: pd.read_excel(DATA_PATH, index_col=0)"
+                )
         else:
             for sep in (",", ";", "\t", " "):
                 try:
@@ -401,7 +431,8 @@ def file_inspector_tool(file_path: str) -> str:
         missing = df.isnull().sum().to_dict()
         return (f"File:{path.name} | Rows:{n_rows} | Cols:{list(df.columns)}\n"
                 f"Dtypes:\n{df.dtypes.to_string()}\nMissing:{missing}\n"
-                f"Sample(5):\n{df.to_string()}\nStats:\n{df.describe().to_string()}")
+                f"Sample(5):\n{df.to_string()}\nStats:\n{df.describe().to_string()}"
+                + unnamed_note)
     except Exception as e:
         return f"[FileInspector ERROR] {e}"
 
@@ -1051,6 +1082,30 @@ _PIPELINE_GUIDE: dict[str, str] = {
 
 **DataArchitect:**
 1. Load from DATA_PATH. Use TARGET_COL — NEVER guess.
+
+   CRITICAL — Handle "Unnamed" columns (instrument-exported files):
+   FileInspector will flag [AUTO-FIX] or [WARNING] if columns are "Unnamed: N".
+   Apply the following loading strategy:
+
+   ```python
+   df = pd.read_csv(DATA_PATH, index_col=0)
+   # If columns are numeric wavenumber strings, cast them:
+   try:
+       df.columns = df.columns.astype(float)
+   except (ValueError, TypeError):
+       pass  # columns are sample IDs or labels — may need transpose
+   # If rows>>cols, the matrix may be transposed (wavenumbers as rows):
+   # Heuristic: if n_cols < 20 and n_rows > 200, try df = df.T
+   print(f"Shape after load: {df.shape} | columns sample: {list(df.columns[:5])}")
+   ```
+   After loading, separate spectrum columns from the TARGET_COL:
+   ```python
+   spec_cols = [c for c in df.columns if c != TARGET_COL]
+   X_raw = df[spec_cols].values.astype(float)
+   y = df[TARGET_COL].values
+   print(f"Spectral matrix: {X_raw.shape} | Target distribution: {pd.Series(y).value_counts().to_dict()}")
+   ```
+
    Detect wavenumber axis (columns or rows) and transpose if needed.
 2. Apply and COMPARE 3 preprocessing variants — save comparison plot:
    a. Raw
