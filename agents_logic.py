@@ -1348,6 +1348,7 @@ def _make_agents(llm: LLM):
 def _build_tasks(
     bias_detective, data_architect, dl_scientist, hpo_specialist, model_auditor,
     file_path: str, task_description: str, pipeline: str, run_id: str,
+    target_col: str = "", datetime_col: str = "",
 ) -> list[Task]:
 
     guide = _PIPELINE_GUIDE[pipeline]
@@ -1654,6 +1655,7 @@ def run_analysis(
     tasks = _build_tasks(
         bias_detective, data_architect, dl_scientist, hpo_specialist, model_auditor,
         file_path, task_description, pipeline, state.run_id,
+        target_col=target_col, datetime_col=datetime_col,
     )
 
     chunks: list[str] = [
