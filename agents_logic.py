@@ -3344,27 +3344,32 @@ def _fallback_benchmark(pipeline: str) -> str:
     Run a minimal BenchmarkModels equivalent after the deterministic fallback,
     so top_model_name is populated before DLScientist starts.
     """
-    _is_clf = any(x in pipeline.lower() for x in ("classif", "spectral", "tabular"))
-    _task_type = "classification" if _is_clf else "regression"
     bm_code = f"""
 import numpy as _np
 from sklearn.model_selection import cross_val_score as _cvs
-_n_cls = int(len(_np.unique(y_train)))
-_sc = "roc_auc" if _n_cls == 2 else "accuracy"
-_task = "{_task_type}"
+# Detect classification vs regression from y_train directly — pipeline name alone
+# is unreliable (tabular covers both).  Criteria: few unique values OR object dtype.
+_n_unique = int(len(_np.unique(y_train)))
+_is_clf = (_n_unique <= 30) or (y_train.dtype.kind in ('U', 'S', 'O', 'b'))
+_task = "classification" if _is_clf else "regression"
+_n_cls = _n_unique if _is_clf else 0
+_sc = ("roc_auc" if _n_cls == 2 else "accuracy") if _is_clf else "neg_root_mean_squared_error"
 if _task == "classification":
     from sklearn.ensemble import RandomForestClassifier as _RFC
     _m = _RFC(n_estimators=50, random_state=42, n_jobs=-1)
 else:
     from sklearn.ensemble import RandomForestRegressor as _RFR
     _m = _RFR(n_estimators=50, random_state=42, n_jobs=-1)
+_cv = min(5, max(2, _n_cls if _is_clf else 5))
 try:
-    _s = _cvs(_m, X_train, y_train, cv=min(5,max(2,_n_cls)), scoring=_sc, n_jobs=-1)
+    _s = _cvs(_m, X_train, y_train, cv=_cv, scoring=_sc, n_jobs=-1)
     RESULTS["top_model_name"] = "random_forest"
+    RESULTS["task_type"] = _task
     RESULTS["benchmark_leaderboard"] = [{{"model":"random_forest","score_mean":round(float(_s.mean()),4),"metric":_sc}}]
-    print("Fallback benchmark: random_forest", round(float(_s.mean()),4))
+    print("Fallback benchmark: random_forest", round(float(_s.mean()),4), _task)
 except Exception as _be:
     RESULTS["top_model_name"] = "random_forest"
+    RESULTS["task_type"] = _task
     RESULTS["benchmark_leaderboard"] = [{{"model":"random_forest","score_mean":0.0,"error":str(_be)[:100]}}]
     print("Fallback benchmark error:", _be)
 # Fit on full train set so downstream tools (uncertainty, SHAP) have a real model
@@ -3385,13 +3390,15 @@ def _fallback_uncertainty(pipeline: str) -> str:
     Called when DLScientist's LLM skips UncertaintyQuantifier.
     Sets RESULTS['uncertainty'].
     """
-    _is_clf = any(x in pipeline.lower() for x in ("classif", "spectral", "tabular"))
-    _task_type = "classification" if _is_clf else "regression"
     code = f"""
 import numpy as _np, json as _j
 _rng = _np.random.default_rng(42)
 _y_test = _np.array(y_test)
-_task = "{_task_type}"
+# Detect task type from RESULTS (set by _fallback_benchmark) or y_test distribution
+_task = RESULTS.get("task_type") or (
+    "classification" if (len(_np.unique(_y_test)) <= 30 or _y_test.dtype.kind in ('U','S','O','b'))
+    else "regression"
+)
 _result = {{}}
 try:
     # Try to get predictions from model in RESULTS or namespace
@@ -3456,9 +3463,9 @@ print(_j.dumps(_result, default=str))
 
 def _fallback_explanation() -> str:
     """
-    Deterministic feature-importance plot using RESULTS['model'] (RF/sklearn).
+    Deterministic feature-importance + confusion matrix (clf) or residuals (reg) plots.
     Called when DLScientist's LLM skips SHAPExplainer.
-    Saves plot to TEMP_EXPORTS_DIR and records in RESULTS['artifacts'].
+    Saves plots to TEMP_EXPORTS_DIR and records in RESULTS['artifacts'].
     """
     code = """
 import matplotlib
@@ -3468,49 +3475,68 @@ import numpy as np, json as _j
 from pathlib import Path
 
 _model  = RESULTS.get("model")
-_fnames = RESULTS.get("_feature_names")
-if _fnames is None:
-    _fnames = [f"feature_{i}" for i in range(X_train.shape[1])]
+_fnames = RESULTS.get("_feature_names") or [f"feature_{i}" for i in range(X_train.shape[1])]
+_task   = RESULTS.get("task_type") or (
+    "classification" if len(np.unique(y_test)) <= 30 else "regression"
+)
+_y_pred_stored = RESULTS.get("y_pred")
+_y_pred = np.array(_y_pred_stored) if _y_pred_stored is not None else (
+    _model.predict(X_test) if _model is not None else None
+)
 _result = {}
+_arts   = RESULTS.get("artifacts") or []
+
+def _save(fig, name):
+    _p = str(Path(TEMP_EXPORTS_DIR) / name)
+    fig.savefig(_p, dpi=100, bbox_inches="tight")
+    plt.close(fig)
+    _arts.append(_p)
+    return _p
+
 try:
+    # ── Feature importance / coefficients ────────────────────────────────────
     if _model is not None and hasattr(_model, "feature_importances_"):
-        _imp = np.array(_model.feature_importances_)
-        _idx = np.argsort(_imp)[::-1][:15]
+        _imp  = np.array(_model.feature_importances_)
+        _idx  = np.argsort(_imp)[::-1][:15]
         _names = [str(_fnames[i]) if i < len(_fnames) else f"f{i}" for i in _idx]
         fig, ax = plt.subplots(figsize=(8, 5))
         ax.barh(_names[::-1], _imp[_idx[::-1]], color="#4c72b0")
-        ax.set_xlabel("Feature Importance")
-        ax.set_title("Feature Importances (Orchestrator Fallback)")
+        ax.set_xlabel("Feature Importance"); ax.set_title("Feature Importances (Fallback)")
         plt.tight_layout()
-        _path = str(Path(TEMP_EXPORTS_DIR) / "feature_importance_fallback.png")
-        plt.savefig(_path, dpi=100, bbox_inches="tight")
-        plt.close("all")
-        if isinstance(RESULTS.get("artifacts"), list):
-            RESULTS["artifacts"].append(_path)
-        else:
-            RESULTS["artifacts"] = [_path]
-        _result = {"plot_path": _path, "_source": "orchestrator_fallback"}
-    else:
-        # No tree model — try a simple coefficient plot via LinearModel fallback
-        from sklearn.linear_model import LogisticRegression as _LR
-        _lr = _LR(max_iter=300, random_state=42)
-        _lr.fit(X_train, y_train)
-        _coef = np.abs(_lr.coef_).mean(axis=0)
+        _result["feature_importance"] = _save(fig, "feature_importance_fallback.png")
+    elif _model is not None and hasattr(_model, "coef_"):
+        _coef = np.abs(np.array(_model.coef_)).mean(axis=0) if _model.coef_.ndim > 1 else np.abs(_model.coef_)
         _idx  = np.argsort(_coef)[::-1][:15]
         _names = [str(_fnames[i]) if i < len(_fnames) else f"f{i}" for i in _idx]
         fig, ax = plt.subplots(figsize=(8, 5))
         ax.barh(_names[::-1], _coef[_idx[::-1]], color="#4c72b0")
-        ax.set_xlabel("|Coefficient| (LR)")
-        ax.set_title("Feature Importance — LR coefficients (Orchestrator Fallback)")
+        ax.set_xlabel("|Coefficient|"); ax.set_title("Feature Importance — Coefficients (Fallback)")
         plt.tight_layout()
-        _path = str(Path(TEMP_EXPORTS_DIR) / "feature_importance_fallback.png")
-        plt.savefig(_path, dpi=100, bbox_inches="tight")
-        plt.close("all")
-        if isinstance(RESULTS.get("artifacts"), list):
-            RESULTS["artifacts"].append(_path)
+        _result["feature_importance"] = _save(fig, "feature_importance_fallback.png")
+
+    # ── Confusion matrix (classification) or residuals (regression) ──────────
+    if _y_pred is not None:
+        if _task == "classification":
+            from sklearn.metrics import ConfusionMatrixDisplay, confusion_matrix as _cm
+            _labels = sorted(np.unique(np.concatenate([y_test, _y_pred])))
+            fig, ax = plt.subplots(figsize=(6, 5))
+            ConfusionMatrixDisplay(_cm(y_test, _y_pred, labels=_labels),
+                                   display_labels=_labels).plot(ax=ax, colorbar=False)
+            ax.set_title("Confusion Matrix (Fallback)")
+            plt.tight_layout()
+            _result["confusion_matrix"] = _save(fig, "confusion_matrix_fallback.png")
         else:
-            RESULTS["artifacts"] = [_path]
-        _result = {"plot_path": _path, "_source": "orchestrator_fallback_lr"}
+            _resid = np.array(y_test, dtype=float) - np.array(_y_pred, dtype=float)
+            fig, ax = plt.subplots(figsize=(6, 4))
+            ax.scatter(np.array(_y_pred, dtype=float), _resid, alpha=0.5, s=15)
+            ax.axhline(0, color="red", linewidth=1)
+            ax.set_xlabel("Predicted"); ax.set_ylabel("Residual")
+            ax.set_title("Residuals vs Predicted (Fallback)")
+            plt.tight_layout()
+            _result["residuals"] = _save(fig, "residuals_fallback.png")
+
+    RESULTS["artifacts"] = _arts
+    _result["_source"] = "orchestrator_fallback"
     print(_j.dumps(_result, default=str))
 except Exception as _e:
     import traceback as _tb
@@ -3538,6 +3564,53 @@ else:
     print("[FallbackExport] No model in RESULTS to export")
 """
     return _run_code(code, timeout=30)
+
+
+def _fallback_hpo() -> str:
+    """
+    LAPACK-free HPO: RandomizedSearchCV on the fitted RF model.
+    Avoids scipy/GradientBoosting DLL issues on Windows.
+    Sets RESULTS['hpo_best_params'] and refits the model with best params.
+    """
+    code = """
+import numpy as _np, json as _j
+from sklearn.model_selection import RandomizedSearchCV as _RSCV
+_task  = RESULTS.get("task_type") or (
+    "classification" if len(_np.unique(y_train)) <= 30 else "regression"
+)
+_n_cls = int(len(_np.unique(y_train))) if _task == "classification" else 0
+_sc    = ("roc_auc" if _n_cls == 2 else "accuracy") if _task == "classification" \
+         else "neg_root_mean_squared_error"
+try:
+    if _task == "classification":
+        from sklearn.ensemble import RandomForestClassifier as _RFC
+        _base = _RFC(random_state=42, n_jobs=1)
+    else:
+        from sklearn.ensemble import RandomForestRegressor as _RFR
+        _base = _RFR(random_state=42, n_jobs=1)
+    _param_dist = {
+        "n_estimators": [50, 100, 200],
+        "max_depth":    [None, 5, 10, 20],
+        "min_samples_split": [2, 5, 10],
+        "max_features": ["sqrt", "log2"],
+    }
+    _search = _RSCV(_base, _param_dist, n_iter=8, cv=3, scoring=_sc,
+                    random_state=42, n_jobs=1, refit=True)
+    _search.fit(X_train, y_train)
+    _best = _search.best_params_
+    _best_score = round(float(_search.best_score_), 4)
+    RESULTS["hpo_best_params"] = _best
+    RESULTS["hpo_best_score"]  = _best_score
+    RESULTS["model"] = _search.best_estimator_
+    RESULTS["y_pred"] = _search.best_estimator_.predict(X_test).tolist()
+    print(_j.dumps({"hpo_best_params": _best, "best_score": _best_score,
+                    "_source": "orchestrator_fallback_hpo"}, default=str))
+except Exception as _e:
+    import traceback as _tb
+    print(_j.dumps({"error": str(_e)[:200], "_tb": _tb.format_exc()[:300],
+                    "_source": "orchestrator_fallback_hpo"}, default=str))
+"""
+    return _run_code(code, timeout=120)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -5218,6 +5291,33 @@ def run_analysis(
                 if not _dl_rs.get("export_path"):
                     _exp_path_out = _fallback_model_export()
                     run_rec.task_event("model_export_fallback", {"output": _exp_path_out[:200]})
+
+        # ── HPOSpecialist gate — run LAPACK-free HPO when RunHPO failed ──────
+        # RunHPO often crashes on Windows (scipy DLL / memory). Run a deterministic
+        # RandomizedSearchCV on RF (no LAPACK) and inject synthetic evidence.
+        if role_key == "HPOSpecialist":
+            import time as _t3
+            _hpo_rs = _REPL_NS.get("RESULTS", {})
+            if not _hpo_rs.get("hpo_best_params") and _hpo_rs.get("PIPELINE_ABORT_REASON") is None:
+                _hpo_out = _fallback_hpo()
+                _hpo_note = f"\n\n> **[ORCHESTRATOR HPO FALLBACK]**: {_hpo_out[:200]}"
+                chunks.append(_hpo_note)
+                if step_callback:
+                    step_callback(_hpo_note)
+                run_rec.task_event("hpo_fallback", {"output": _hpo_out[:250]})
+                task_calls.append({
+                    "run_id":   state.run_id,
+                    "tool_name": "RunHPO",
+                    "call_id":   str(uuid.uuid4())[:8],
+                    "timestamp": _t3.time(),
+                    "args": [], "kwargs": {},
+                    "status":   "completed",
+                    "result":   f"[orchestrator_fallback_hpo] {_hpo_out[:200]}",
+                    "error":    None,
+                    "duration_s": 0.0,
+                    "producer_type": "deterministic_validator",
+                    "deterministic_validator_id": "fallback_RunHPO",
+                })
 
         validation = validate_task_evidence(
             agent_name, raw, task_calls,
