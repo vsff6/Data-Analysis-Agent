@@ -2484,84 +2484,289 @@ print(f"Loaded {{_name}} | classes={{_nc}} | freeze={{_freeze}} | trainable:{{_t
 # SECTION 5 — PIPELINE DETECTION
 # ═════════════════════════════════════════════════════════════════════════════
 
+# Image file extensions recognised as image-only inputs
+_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".tiff", ".tif", ".webp", ".gif"})
+# Tabular data extensions
+_DATA_EXTS  = frozenset({".csv", ".xlsx", ".xls", ".parquet"})
+# Minimum image fraction in a ZIP to route to image_auto
+_ZIP_IMAGE_FRACTION_THRESHOLD = 0.5
+# Minimum number of images in a ZIP to route to image_auto (avoids 1-image zips)
+_ZIP_IMAGE_COUNT_THRESHOLD = 3
+# Minimum number of numeric-named columns to signal spectral (wide) format
+_SPECTRAL_NUMERIC_COL_THRESHOLD = 20
+
+# Module-level diagnostics from the last detect_pipeline() call.
+# Read with get_detection_diagnostics().
+_LAST_DETECTION_DIAGNOSTICS: dict = {}
+
+
+def get_detection_diagnostics() -> dict:
+    """Return structured diagnostics from the most recent detect_pipeline() call."""
+    return dict(_LAST_DETECTION_DIAGNOSTICS)
+
+
+def _zip_contents(zip_path: str) -> dict:
+    """
+    Peek inside a ZIP without extracting.
+    Returns counts of image vs data files and a sample of names.
+    On corrupt/unreadable ZIP raises zipfile.BadZipFile (caller handles).
+    """
+    with zipfile.ZipFile(zip_path) as zf:
+        names = zf.namelist()
+    # Exclude directory entries
+    file_names = [n for n in names if not n.endswith("/")]
+    image_count = sum(1 for n in file_names if Path(n).suffix.lower() in _IMAGE_EXTS)
+    data_count  = sum(1 for n in file_names if Path(n).suffix.lower() in _DATA_EXTS)
+    total       = len(file_names)
+    return {
+        "total": total,
+        "image_count": image_count,
+        "data_count":  data_count,
+        "image_fraction": image_count / max(total, 1),
+        "names_sample": file_names[:20],
+    }
+
+
+def _schema_looks_spectral(df: pd.DataFrame, target_col: str = "") -> bool:
+    """
+    True when the DataFrame looks like spectral (FTIR/NIR/Raman) data.
+
+    Heuristics (OR):
+    a. Wide format: ≥20 columns whose names parse as numbers after stripping
+       common spectral prefixes/suffixes (X_, wn_, nm_, cm-1 …).
+    b. Long format: column named 'wavelength', 'wavenumber', or 'absorbance' /
+       'transmittance' is present (instrument export with explicit axis labels).
+    """
+    non_target = [c for c in df.columns if c != target_col]
+    # (b) long-format indicator columns
+    long_format_keywords = {"wavelength", "wavenumber", "absorbance", "transmittance",
+                             "reflectance", "raman_shift", "wavenumbers"}
+    for col in non_target:
+        if str(col).strip().lower() in long_format_keywords:
+            return True
+    # (a) wide-format: count numeric-named columns
+    numeric_col_count = 0
+    prefix_pattern = re.compile(
+        r"^(?:X_|wn_|nm_|wave_|wavenumber_|wavenumbers_|raman_)?", re.IGNORECASE
+    )
+    suffix_pattern = re.compile(r"(?:nm|cm-1|cm_1|μm|um|_nm|_cm)$", re.IGNORECASE)
+    for col in non_target:
+        cleaned = suffix_pattern.sub("", prefix_pattern.sub("", str(col).strip()))
+        try:
+            float(cleaned)
+            numeric_col_count += 1
+        except ValueError:
+            pass
+    return numeric_col_count >= _SPECTRAL_NUMERIC_COL_THRESHOLD
+
+
+def _schema_looks_timeseries(df: pd.DataFrame, datetime_col: str = "",
+                              target_col: str = "") -> bool:
+    """
+    True when the DataFrame looks like time-series data.
+
+    Heuristics (OR, in order):
+    a. An explicit datetime_col exists in the DataFrame.
+    b. A non-numeric column that pd.to_datetime() parses with >80% success.
+    c. A numeric column whose name contains a time-axis keyword
+       (time, date, timestamp, step, period, tick, seq, elapsed, cycle).
+    """
+    if datetime_col and datetime_col in df.columns:
+        return True
+
+    time_name_keywords = {
+        "time", "date", "timestamp", "datetime", "step", "period",
+        "tick", "seq", "elapsed", "cycle", "epoch", "minute", "hour", "day",
+    }
+    for col in df.columns:
+        if col in (datetime_col, target_col):
+            continue
+        col_lower = str(col).lower()
+        # (b) string column parseable as dates
+        if not pd.api.types.is_numeric_dtype(df[col]):
+            try:
+                parsed = pd.to_datetime(df[col], errors="coerce")
+                if parsed.notna().mean() > 0.8:
+                    return True
+            except Exception:
+                pass
+        # (c) numeric column with time-axis name
+        if pd.api.types.is_numeric_dtype(df[col]):
+            if any(k in col_lower for k in time_name_keywords):
+                return True
+
+    return False
+
+
+def _ts_mode(ts_task_mode: str) -> str:
+    """Resolve time-series sub-mode to 'timeseries_forecast' or 'timeseries_classify'."""
+    return ("timeseries_forecast"
+            if (ts_task_mode or "").strip().lower() == "forecast"
+            else "timeseries_classify")
+
+
 def detect_pipeline(file_path: str, task_description: str,
                     group_id_col: str = "", ts_task_mode: str = "",
                     pipeline_override: str = "", target_col: str = "") -> str:
     """
-    Returns one of: image | spectral | timeseries_forecast | timeseries_classify | tabular
+    Return one of: image_auto | spectral | timeseries_forecast |
+                   timeseries_classify | tabular | unknown
 
     Detection order (first match wins):
-      1. Explicit pipeline_override from the user (never second-guessed).
-      2. File-extension based (images / zip-of-images).
-      3. Structural signal: GROUP_ID_COL is set → this IS panel/multi-stream
-         (long-format) time-series data, regardless of task wording. ts_task_mode
-         (if given) picks forecast vs classify; if not given, default to
-         classify, since a grouped panel with no explicit forecast intent is
-         almost always a per-cycle/per-sample classification problem.
-      4. Structural signal: no GROUP_ID_COL, but the file structurally looks
-         like WIDE FORMAT WITH ARRAY CELLS (each row already one cycle, one or
-         more columns holding a serialized signal). Same forecast/classify
-         disambiguation as above. This mirrors the sniff PanelInspector and
-         the task-builder already perform — kept in sync so the pipeline
-         LABEL shown to the user matches what will actually run.
-      5. Keyword-based fallback on the task description (legacy behaviour, kept
-         for plain tabular/spectral datasets with neither structural signal).
+
+      1. Explicit pipeline_override — never second-guessed.
+      2. Directory input → image_auto.
+      3. Single image file → image_auto.
+      4. ZIP archive → inspect contents:
+           image fraction ≥ 0.5 AND image count ≥ 3 → image_auto
+           corrupt / unreadable ZIP → unknown (never silently tabular)
+           otherwise → proceed to schema detection on any data file inside
+      5. Tabular file (CSV/XLSX/Parquet) → schema detection:
+           a. group_id_col set → timeseries_{mode}  (user structural hint)
+           b. Array-cell columns present → timeseries_{mode}  (wide serialised TS)
+           c. Spectral schema (wide numeric cols or long-format axis cols) → spectral
+           d. Datetime schema (parseable date column or named time column) →
+              timeseries_{mode}
+           e. Keyword fallback on task description (legacy, kept for plain files)
+           f. → tabular
+      6. Unknown file type → unknown
     """
+    global _LAST_DETECTION_DIAGNOSTICS
+
+    diag: dict = {
+        "received_path":   file_path,
+        "task_description": task_description,
+        "pipeline_override": pipeline_override,
+        "group_id_col":    group_id_col,
+        "ts_task_mode":    ts_task_mode,
+        "target_col":      target_col,
+        "file_type":       None,
+        "zip_contents":    None,
+        "schema_signals":  {},
+        "keyword_signals": {},
+        "selected_pipeline": None,
+        "rationale":       None,
+    }
+
+    def _finish(pipeline: str, rationale: str) -> str:
+        diag["selected_pipeline"] = pipeline
+        diag["rationale"] = rationale
+        _LAST_DETECTION_DIAGNOSTICS.update(diag)
+        return pipeline
+
+    # ── Step 1: Explicit override ─────────────────────────────────────────────
     valid_pipelines = {"image", "image_auto", "spectral", "timeseries_forecast",
                        "timeseries_classify", "tabular"}
     if pipeline_override and pipeline_override.strip().lower() in valid_pipelines:
-        return pipeline_override.strip().lower()
+        return _finish(pipeline_override.strip().lower(), "explicit user override")
 
-    if file_path:
-        p = Path(file_path)
-        # A directory of images → image_auto autonomous pipeline
-        if p.is_dir():
-            return "image_auto"
-        if p.suffix.lower() in {".png",".jpg",".jpeg",".bmp",".tiff",".gif",".zip"}:
-            # zip could be images or data — check task description
-            if Path(file_path).suffix.lower() == ".zip":
-                task_lower = task_description.lower()
-                if any(k in task_lower for k in ["image","classify image","defect","visual","photo","picture"]):
-                    return "image"
-            else:
-                return "image"
+    if not file_path:
+        return _finish("unknown", "no file path provided")
 
-    t = task_description.lower()
+    p = Path(file_path)
 
-    # Structural detection takes priority over keyword guessing.
-    if group_id_col:
-        mode = (ts_task_mode or "").strip().lower()
-        if mode == "forecast":
-            return "timeseries_forecast"
-        return "timeseries_classify"
+    # ── Step 2: Directory ─────────────────────────────────────────────────────
+    if p.is_dir():
+        diag["file_type"] = "directory"
+        return _finish("image_auto", "input is a directory")
 
-    if not group_id_col and file_path and Path(file_path).suffix.lower() in {".csv", ".xlsx", ".xls"}:
+    ext = p.suffix.lower()
+    diag["file_type"] = ext or "no-extension"
+
+    # ── Step 3: Single image file ─────────────────────────────────────────────
+    if ext in _IMAGE_EXTS:
+        return _finish("image_auto", f"single image file ({ext})")
+
+    # ── Step 4: ZIP archive ───────────────────────────────────────────────────
+    if ext == ".zip":
         try:
-            ext = Path(file_path).suffix.lower()
-            df_sample = (pd.read_csv(file_path, sep=None, engine="python", nrows=20) if ext == ".csv"
-                        else pd.read_excel(file_path, nrows=20))
-            if _detect_array_cell_columns(df_sample, exclude={target_col} - {""}):
-                mode = (ts_task_mode or "").strip().lower()
-                if mode == "forecast":
-                    return "timeseries_forecast"
-                return "timeseries_classify"
-        except Exception:
-            pass
+            contents = _zip_contents(file_path)
+        except (zipfile.BadZipFile, Exception) as exc:
+            diag["zip_contents"] = {"error": str(exc)}
+            return _finish("unknown", f"corrupt or unreadable ZIP: {exc}")
 
-    if any(k in t for k in {"ftir","nir","spectral","spectrum","wavenumber","absorbance",
-                             "transmittance","spectra","raman","uv-vis"}):
-        return "spectral"
+        diag["zip_contents"] = contents
 
-    ts_keywords = {"time series","timeseries","time-series","forecast","temporal",
-                   "sequence","seasonal","arima","lstm","trend"}
-    classify_keywords = {"classify","classification","predict whether","ok/nok",
-                          "pass/fail","label","category","categorize"}
-    if any(k in t for k in ts_keywords):
-        if any(k in t for k in classify_keywords):
-            return "timeseries_classify"
-        return "timeseries_forecast"
+        if (contents["image_fraction"] >= _ZIP_IMAGE_FRACTION_THRESHOLD
+                and contents["image_count"] >= _ZIP_IMAGE_COUNT_THRESHOLD):
+            return _finish(
+                "image_auto",
+                f"ZIP is {contents['image_fraction']:.0%} images "
+                f"({contents['image_count']} of {contents['total']} files)",
+            )
 
-    return "tabular"
+        # Mixed/data-dominant ZIP: fall through to keyword detection below
+        # (we don't extract the ZIP for schema analysis — too expensive)
+        diag["schema_signals"]["zip_mixed"] = True
+
+    # ── Step 5: Tabular file — schema detection ───────────────────────────────
+    if ext in _DATA_EXTS or ext == ".zip":
+        t = task_description.lower()
+
+        # (a) User-provided group column → panel / long-format TS
+        if group_id_col:
+            diag["schema_signals"]["group_id_col"] = group_id_col
+            return _finish(_ts_mode(ts_task_mode), "group_id_col set (long-format TS)")
+
+        # Schema inspection (only for non-ZIP tabular files)
+        df_sample: pd.DataFrame | None = None
+        if ext in _DATA_EXTS:
+            try:
+                if ext == ".csv":
+                    df_sample = pd.read_csv(file_path, sep=None, engine="python", nrows=50)
+                elif ext in (".xlsx", ".xls"):
+                    df_sample = pd.read_excel(file_path, nrows=50)
+                elif ext == ".parquet":
+                    df_sample = pd.read_parquet(file_path).head(50)
+                diag["schema_signals"]["columns"] = list(df_sample.columns)
+                diag["schema_signals"]["n_cols"] = len(df_sample.columns)
+            except Exception as exc:
+                diag["schema_signals"]["read_error"] = str(exc)
+
+        if df_sample is not None:
+            # (b) Wide-format array-cell columns → TS
+            array_cols = _detect_array_cell_columns(df_sample, exclude={target_col} - {""})
+            if array_cols:
+                diag["schema_signals"]["array_cell_cols"] = array_cols
+                return _finish(_ts_mode(ts_task_mode), "wide-format array-cell columns detected")
+
+            # (c) Spectral schema
+            if _schema_looks_spectral(df_sample, target_col):
+                diag["schema_signals"]["spectral_schema"] = True
+                return _finish("spectral", "spectral schema detected (numeric col names or axis labels)")
+
+            # (d) Datetime / time-axis schema
+            if _schema_looks_timeseries(df_sample, "", target_col):
+                diag["schema_signals"]["timeseries_schema"] = True
+                return _finish(_ts_mode(ts_task_mode), "datetime or time-axis column detected")
+
+        # (e) Keyword fallback — kept for backward compatibility
+        spectral_kw = {"ftir", "nir", "spectral", "spectrum", "wavenumber", "absorbance",
+                       "transmittance", "spectra", "raman", "uv-vis"}
+        matched_spectral = [k for k in spectral_kw if k in t]
+        diag["keyword_signals"]["spectral"] = matched_spectral
+        if matched_spectral:
+            return _finish("spectral", f"spectral keyword(s): {matched_spectral}")
+
+        ts_kw = {"time series", "timeseries", "time-series", "forecast", "temporal",
+                 "sequence", "seasonal", "arima", "lstm", "trend"}
+        cls_kw = {"classify", "classification", "predict whether", "ok/nok",
+                  "pass/fail", "label", "category", "categorize"}
+        matched_ts = [k for k in ts_kw if k in t]
+        diag["keyword_signals"]["timeseries"] = matched_ts
+        if matched_ts:
+            matched_cls = [k for k in cls_kw if k in t]
+            diag["keyword_signals"]["classify"] = matched_cls
+            if matched_cls:
+                return _finish("timeseries_classify", f"TS keyword(s) + classify keyword(s): {matched_ts}")
+            return _finish("timeseries_forecast", f"TS keyword(s): {matched_ts}")
+
+        # (f) Default for known tabular types
+        if ext in _DATA_EXTS:
+            return _finish("tabular", "no structural or keyword signals matched; known tabular extension")
+
+    # ── Step 6: Unknown file type ─────────────────────────────────────────────
+    return _finish("unknown", f"unrecognised file extension: {ext!r}")
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -4270,9 +4475,7 @@ def run_analysis(
         except Exception:
             pass
 
-    pipeline = detect_pipeline(file_path, task_description,
-                               group_id_col, ts_task_mode, pipeline_override,
-                               target_col)
+    pipeline = _early_pipeline  # already computed above; avoid re-running detection
 
     # Image label discovery (deterministic — before agents start)
     if pipeline == "image":
