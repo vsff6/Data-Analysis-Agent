@@ -60,10 +60,11 @@ def _ensure_image_pipeline() -> list:
 # SECTION 0 — CONSTANTS
 # ═════════════════════════════════════════════════════════════════════════════
 
-TEMP_EXPORTS_DIR = Path("./temp_exports")
+_PROJECT_ROOT    = Path(__file__).resolve().parent
+TEMP_EXPORTS_DIR = (_PROJECT_ROOT / "temp_exports").resolve()
 TEMP_EXPORTS_DIR.mkdir(exist_ok=True)
 
-RUN_RECORDS_DIR = Path("./run_records")
+RUN_RECORDS_DIR  = (_PROJECT_ROOT / "run_records").resolve()
 RUN_RECORDS_DIR.mkdir(exist_ok=True)
 
 # Maps substrings found in CrewAI agent names to canonical role keys.
@@ -4212,21 +4213,26 @@ def _run_image_auto_pipeline(
     """
     global _REPL_NS
 
-    # Resolve image directory (support directory path or ZIP)
-    img_path = Path(file_path)
+    # ── 1. Create run-scoped workspace BEFORE extracting anything ─────────────
+    state     = StateManager()
+    workspace = TEMP_EXPORTS_DIR / f"run_{state.run_id}"
+    extracted_dir = workspace / "extracted"
+    workspace.mkdir(parents=True, exist_ok=True)
+    extracted_dir.mkdir(exist_ok=True)
+
+    # ── 2. Resolve image directory — all paths become absolute here ───────────
+    img_path = Path(file_path).resolve()
     if img_path.is_dir():
-        image_dir = str(img_path.resolve())
+        image_dir = str(img_path)
     elif img_path.suffix.lower() == ".zip":
-        # Extract ZIP to a temp subdirectory
-        extract_dir = TEMP_EXPORTS_DIR / f"img_extract_{uuid.uuid4().hex[:8]}"
-        extract_dir.mkdir(parents=True, exist_ok=True)
         import zipfile as _zf
-        with _zf.ZipFile(file_path) as zf:
-            zf.extractall(str(extract_dir))
-        image_dir = str(extract_dir)
+        with _zf.ZipFile(str(img_path)) as zf:
+            zf.extractall(str(extracted_dir))
+        image_dir = str(extracted_dir.resolve())
     else:
+        shutil.rmtree(workspace, ignore_errors=True)
         return {
-            "run_id": "aborted", "pipeline": "image_auto",
+            "run_id": state.run_id, "pipeline": "image_auto",
             "thoughts": f"Expected an image directory or ZIP file, got: {file_path}",
             "audit_log": "Aborted — unsupported input for image_auto pipeline.",
             "log_file": "", "artifacts": [], "leaderboard": [],
@@ -4236,12 +4242,34 @@ def _run_image_auto_pipeline(
             "pipeline_status": "ABORTED",
         }
 
-    # Clean up previous image_auto subdirs in temp_exports
-    for d in TEMP_EXPORTS_DIR.iterdir():
-        if d.is_dir() and (d.name.startswith("image_") or d.name.startswith("img_extract_")):
-            shutil.rmtree(d, ignore_errors=True)
+    # ── 3. Validate image_dir before handing it to the crew ───────────────────
+    image_path = Path(image_dir)
+    if not image_path.exists():
+        shutil.rmtree(workspace, ignore_errors=True)
+        return {
+            "run_id": state.run_id, "pipeline": "image_auto",
+            "thoughts": f"Image directory not found after resolution: {image_dir}",
+            "audit_log": f"Aborted — path does not exist: {image_dir}",
+            "log_file": "", "artifacts": [], "leaderboard": [],
+            "uncertainty": {}, "hpo_params": {}, "hpo_value": None,
+            "export_path": "", "zip_path": "", "data_provenance": "unknown",
+            "segment_performance": {}, "feature_extraction_log": [], "n_groups": None,
+            "pipeline_status": "ABORTED",
+        }
+    if not image_path.is_dir():
+        shutil.rmtree(workspace, ignore_errors=True)
+        return {
+            "run_id": state.run_id, "pipeline": "image_auto",
+            "thoughts": f"Image input is not a directory: {image_dir}",
+            "audit_log": f"Aborted — not a directory: {image_dir}",
+            "log_file": "", "artifacts": [], "leaderboard": [],
+            "uncertainty": {}, "hpo_params": {}, "hpo_value": None,
+            "export_path": "", "zip_path": "", "data_provenance": "unknown",
+            "segment_performance": {}, "feature_extraction_log": [], "n_groups": None,
+            "pipeline_status": "ABORTED",
+        }
 
-    # Reset shared namespace
+    # ── 4. Reset shared namespace ─────────────────────────────────────────────
     _REPL_NS = _init_namespace(file_path, "", "", "", "auto", "", "")
     _REPL_NS["RESULTS"]["data_provenance"] = "real"
     _REPL_NS["IMAGE_DIR"] = image_dir
@@ -4258,25 +4286,45 @@ def _run_image_auto_pipeline(
     except Exception:
         pass
 
-    state   = StateManager()
     run_rec = RunRecord(state.run_id)
     RunRecord.recover_stale()
     run_rec.start({
         "file_path": file_path,
         "image_dir": image_dir,
+        "workspace": str(workspace),
         "pipeline": "image_auto",
         "mode_override": mode_override,
         "model": os.getenv("LLM_PROVIDER", "openai"),
     })
 
+    # ── 5. Structured diagnostics before crew kickoff ─────────────────────────
+    _diag_lines = [
+        f"[IMAGE PIPELINE DIAGNOSTICS]",
+        f"  run_id      = {state.run_id}",
+        f"  file_path   = {file_path}",
+        f"  image_dir   = {image_dir}",
+        f"  workspace   = {workspace}",
+        f"  cwd         = {os.getcwd()}",
+        f"  dir_exists  = {image_path.exists()}",
+        f"  dir_is_dir  = {image_path.is_dir()}",
+    ]
+    try:
+        n_images = sum(1 for _ in image_path.rglob("*") if _.suffix.lower()
+                       in {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".webp"})
+        _diag_lines.append(f"  n_images    = {n_images}")
+    except Exception as _de:
+        _diag_lines.append(f"  n_images    = ERROR({_de})")
+    _diag_str = "\n".join(_diag_lines)
+
     llm            = get_llm()
     image_analyst  = _make_image_analyst_agent(llm)
-    guide          = _PIPELINE_GUIDES.get("image_auto", "")
+    guide          = _PIPELINE_GUIDE.get("image_auto", "")
     chunks: list   = [
         f"# Run `{state.run_id}` — **IMAGE_AUTO**\n\n"
         f"> Image directory: `{image_dir}`\n"
         f"> Mode override: `{mode_override or '(auto)'}`\n\n"
         f"> 1 agent: ImageAnalyst\n\n---\n\n"
+        f"```\n{_diag_str}\n```\n\n"
     ]
 
     def _on_step(step: Any) -> None:
@@ -4327,7 +4375,7 @@ def _run_image_auto_pipeline(
     results_ns = _REPL_NS.get("RESULTS", {})
     artifacts  = [p for p in results_ns.get("artifacts", []) if Path(p).exists()]
 
-    # Also pick up any PNGs written directly to temp_exports subdirs
+    # Also pick up any PNGs written directly to the workspace artifacts subdir
     for d in TEMP_EXPORTS_DIR.iterdir():
         if d.is_dir() and d.name.startswith("image_"):
             for png in d.glob("**/*.png"):
@@ -4344,6 +4392,9 @@ def _run_image_auto_pipeline(
         chunks.append(f"\n\n[POST-PROCESSING ERROR] {_e}")
     finally:
         run_rec.complete(pipeline_status)
+        # Clean up the extraction subdirectory only — artifacts dirs are kept
+        if extracted_dir.exists() and extracted_dir != image_path:
+            shutil.rmtree(extracted_dir, ignore_errors=True)
 
     return {
         "run_id": state.run_id,

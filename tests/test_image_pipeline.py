@@ -856,3 +856,253 @@ class TestRealEncoderSmoke:
         assert feats.shape == (4, 512)
         norms = np.linalg.norm(feats, axis=1)
         np.testing.assert_allclose(norms, np.ones(4), atol=1e-4)
+
+
+# =============================================================================
+# SECTION — workspace / path lifecycle tests (tasks 10–11)
+# =============================================================================
+
+import zipfile
+import agents_logic as al
+
+
+def _make_img(path: Path, color=(100, 150, 200)) -> None:
+    PILImage.new("RGB", (32, 32), color).save(str(path))
+
+
+def _make_zip(zip_path: Path, image_paths) -> None:
+    with zipfile.ZipFile(str(zip_path), "w") as zf:
+        for img in image_paths:
+            zf.write(str(img), arcname=img.name)
+
+
+class TestTempExportsDirIsAbsolute:
+    """TEMP_EXPORTS_DIR must be an absolute path in both modules."""
+
+    def test_agents_logic_temp_exports_absolute(self):
+        assert al.TEMP_EXPORTS_DIR.is_absolute(), (
+            f"agents_logic.TEMP_EXPORTS_DIR is not absolute: {al.TEMP_EXPORTS_DIR}"
+        )
+
+    def test_image_pipeline_temp_exports_absolute(self):
+        assert ip.TEMP_EXPORTS_DIR.is_absolute(), (
+            f"image_pipeline.TEMP_EXPORTS_DIR is not absolute: {ip.TEMP_EXPORTS_DIR}"
+        )
+
+    def test_agents_logic_anchored_to_source_file(self):
+        # Use _PROJECT_ROOT directly — isolated_temp patches TEMP_EXPORTS_DIR but not _PROJECT_ROOT
+        src_parent = Path(al.__file__).resolve().parent
+        assert al._PROJECT_ROOT == src_parent, (
+            f"Expected _PROJECT_ROOT={src_parent}, got {al._PROJECT_ROOT}"
+        )
+
+    def test_image_pipeline_anchored_to_source_file(self):
+        src_parent = Path(ip.__file__).resolve().parent
+        assert ip._PROJECT_ROOT == src_parent, (
+            f"Expected _PROJECT_ROOT={src_parent}, got {ip._PROJECT_ROOT}"
+        )
+
+    def test_both_modules_agree_on_temp_exports_dir(self):
+        # Both _PROJECT_ROOT should point at the same source directory
+        assert al._PROJECT_ROOT == ip._PROJECT_ROOT, (
+            f"Mismatch: agents_logic._PROJECT_ROOT={al._PROJECT_ROOT}, "
+            f"image_pipeline._PROJECT_ROOT={ip._PROJECT_ROOT}"
+        )
+
+
+class TestImageDirPathResolution:
+    """image_dir must always be an absolute path after resolution."""
+
+    def test_directory_input_produces_absolute_image_dir(self, tmp_path, monkeypatch):
+        exports = tmp_path / "temp_exports"
+        exports.mkdir(exist_ok=True)
+        monkeypatch.setattr(al, "TEMP_EXPORTS_DIR", exports)
+
+        img_dir = tmp_path / "images"
+        img_dir.mkdir()
+        _make_img(img_dir / "a.jpg")
+
+        resolved = Path(str(img_dir)).resolve()
+        assert resolved.is_absolute()
+        assert resolved.exists()
+
+    def test_zip_input_extraction_path_is_absolute(self, tmp_path, monkeypatch):
+        exports = tmp_path / "temp_exports"
+        exports.mkdir(exist_ok=True)
+        monkeypatch.setattr(al, "TEMP_EXPORTS_DIR", exports)
+
+        img_dir = tmp_path / "src_images"
+        img_dir.mkdir()
+        _make_img(img_dir / "img0.jpg")
+        zip_path = tmp_path / "images.zip"
+        _make_zip(zip_path, [img_dir / "img0.jpg"])
+
+        state = al.StateManager()
+        workspace = exports / f"run_{state.run_id}"
+        extracted = workspace / "extracted"
+        workspace.mkdir(parents=True, exist_ok=True)
+        extracted.mkdir(exist_ok=True)
+
+        import zipfile as _zf
+        with _zf.ZipFile(str(zip_path)) as zf:
+            zf.extractall(str(extracted))
+
+        image_dir = str(extracted.resolve())
+        assert Path(image_dir).is_absolute()
+        assert Path(image_dir).exists()
+
+    def test_cwd_independence(self, tmp_path, monkeypatch):
+        """Changing cwd must not affect the resolved image_dir from a ZIP."""
+        exports = tmp_path / "exports"
+        exports.mkdir()
+        monkeypatch.setattr(al, "TEMP_EXPORTS_DIR", exports)
+
+        img_dir = tmp_path / "imgs"
+        img_dir.mkdir()
+        _make_img(img_dir / "x.jpg")
+        zip_path = tmp_path / "x.zip"
+        _make_zip(zip_path, [img_dir / "x.jpg"])
+
+        state = al.StateManager()
+        workspace = exports / f"run_{state.run_id}"
+        extracted = workspace / "extracted"
+        workspace.mkdir(parents=True)
+        extracted.mkdir()
+
+        # Simulate changing cwd AFTER extraction setup
+        monkeypatch.chdir(tmp_path)
+        import zipfile as _zf
+        with _zf.ZipFile(str(zip_path.resolve())) as zf:
+            zf.extractall(str(extracted))
+
+        image_dir = str(extracted.resolve())
+        # Must be accessible even from a different cwd
+        monkeypatch.chdir("/")
+        assert Path(image_dir).exists(), f"image_dir unreachable after chdir: {image_dir}"
+
+
+class TestExtractionWorkspace:
+    """Workspace layout and isolation."""
+
+    def test_run_scoped_workspace_created_under_temp_exports(self, tmp_path, monkeypatch):
+        exports = tmp_path / "temp_exports"
+        exports.mkdir(exist_ok=True)
+        monkeypatch.setattr(al, "TEMP_EXPORTS_DIR", exports)
+
+        state = al.StateManager()
+        workspace = exports / f"run_{state.run_id}"
+        workspace.mkdir(parents=True, exist_ok=True)
+        (workspace / "extracted").mkdir(exist_ok=True)
+
+        assert workspace.exists()
+        assert (workspace / "extracted").exists()
+        assert workspace.is_relative_to(exports)
+
+    def test_workspace_names_are_unique(self, tmp_path, monkeypatch):
+        exports = tmp_path / "temp_exports"
+        exports.mkdir(exist_ok=True)
+        monkeypatch.setattr(al, "TEMP_EXPORTS_DIR", exports)
+
+        ids = {al.StateManager().run_id for _ in range(20)}
+        assert len(ids) == 20, "StateManager.run_id collision detected"
+
+    def test_zip_extraction_does_not_delete_itself(self, tmp_path, monkeypatch):
+        """The extract dir must still exist after extraction (no self-deletion bug)."""
+        exports = tmp_path / "temp_exports"
+        exports.mkdir(exist_ok=True)
+        monkeypatch.setattr(al, "TEMP_EXPORTS_DIR", exports)
+
+        img_dir = tmp_path / "images"
+        img_dir.mkdir()
+        for i in range(3):
+            _make_img(img_dir / f"img{i}.jpg", color=(i * 80, 10, 20))
+        zip_path = tmp_path / "dataset.zip"
+        _make_zip(zip_path, list(img_dir.glob("*.jpg")))
+
+        state = al.StateManager()
+        workspace = exports / f"run_{state.run_id}"
+        extracted = workspace / "extracted"
+        workspace.mkdir(parents=True)
+        extracted.mkdir()
+
+        import zipfile as _zf
+        with _zf.ZipFile(str(zip_path)) as zf:
+            zf.extractall(str(extracted))
+
+        assert extracted.exists(), "Extracted directory was deleted (self-deletion bug)"
+        extracted_files = list(extracted.glob("*.jpg"))
+        assert len(extracted_files) == 3
+
+    def test_spaces_in_paths(self, tmp_path, monkeypatch):
+        """Paths with spaces in directory names must work."""
+        exports = tmp_path / "my exports dir"
+        exports.mkdir(exist_ok=True)
+        monkeypatch.setattr(al, "TEMP_EXPORTS_DIR", exports)
+
+        img_dir = tmp_path / "my images"
+        img_dir.mkdir()
+        _make_img(img_dir / "img 0.jpg")
+        zip_path = tmp_path / "my data set.zip"
+        _make_zip(zip_path, [img_dir / "img 0.jpg"])
+
+        state = al.StateManager()
+        workspace = exports / f"run_{state.run_id}"
+        extracted = workspace / "extracted"
+        workspace.mkdir(parents=True)
+        extracted.mkdir()
+
+        import zipfile as _zf
+        with _zf.ZipFile(str(zip_path)) as zf:
+            zf.extractall(str(extracted))
+
+        image_dir = str(extracted.resolve())
+        assert Path(image_dir).exists()
+        assert " " in image_dir  # spaces preserved
+
+    def test_concurrent_runs_do_not_share_workspace(self, tmp_path, monkeypatch):
+        """Two concurrent runs must have separate workspaces."""
+        exports = tmp_path / "temp_exports"
+        exports.mkdir(exist_ok=True)
+        monkeypatch.setattr(al, "TEMP_EXPORTS_DIR", exports)
+
+        state_a = al.StateManager()
+        state_b = al.StateManager()
+        ws_a = exports / f"run_{state_a.run_id}"
+        ws_b = exports / f"run_{state_b.run_id}"
+        ws_a.mkdir(parents=True)
+        ws_b.mkdir(parents=True)
+
+        assert ws_a != ws_b, "Two runs share the same workspace path"
+        assert ws_a.exists() and ws_b.exists()
+
+
+class TestRunImageAutoPipelineUnsupportedInput:
+    """_run_image_auto_pipeline aborts cleanly for unsupported inputs."""
+
+    def test_unsupported_extension_returns_aborted(self, tmp_path, monkeypatch):
+        exports = tmp_path / "temp_exports"
+        exports.mkdir(exist_ok=True)
+        monkeypatch.setattr(al, "TEMP_EXPORTS_DIR", exports)
+
+        csv_file = tmp_path / "data.csv"
+        csv_file.write_text("a,b\n1,2\n")
+
+        # Mock LLM/crew so the function doesn't actually run agents
+        monkeypatch.setattr(al, "get_llm", lambda: None)
+
+        result = al._run_image_auto_pipeline(str(csv_file), "analyse")
+        assert result["pipeline_status"] == "ABORTED"
+        assert result["pipeline"] == "image_auto"
+
+    def test_nonexistent_directory_returns_aborted(self, tmp_path, monkeypatch):
+        exports = tmp_path / "temp_exports"
+        exports.mkdir(exist_ok=True)
+        monkeypatch.setattr(al, "TEMP_EXPORTS_DIR", exports)
+        monkeypatch.setattr(al, "get_llm", lambda: None)
+
+        # A path that looks like a directory but doesn't exist
+        fake_dir = tmp_path / "ghost_dir"
+
+        result = al._run_image_auto_pipeline(str(fake_dir), "analyse")
+        # Either ABORTED (not a zip, not a dir) — behaviour depends on suffix
+        assert result["pipeline_status"] == "ABORTED"

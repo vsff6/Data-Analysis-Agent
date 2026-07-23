@@ -28,8 +28,9 @@ from crewai.tools import tool
 
 logger = logging.getLogger(__name__)
 
-# ── Paths (mirror agents_logic.py conventions) ────────────────────────────────
-TEMP_EXPORTS_DIR = Path("./temp_exports")
+# ── Paths (anchored to this source file, not to cwd) ─────────────────────────
+_PROJECT_ROOT    = Path(__file__).resolve().parent
+TEMP_EXPORTS_DIR = (_PROJECT_ROOT / "temp_exports").resolve()
 IMAGE_CACHE_DIR  = TEMP_EXPORTS_DIR / "image_cache"
 
 # ── Supported image extensions ────────────────────────────────────────────────
