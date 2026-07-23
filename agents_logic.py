@@ -39,6 +39,23 @@ import pandas as pd
 from crewai import Agent, Crew, LLM, Process, Task
 from crewai.tools import tool
 
+# Image pipeline — imported lazily at use site to avoid startup cost when not needed
+# (also avoids circular import: image_pipeline imports agents_logic at runtime)
+_IMAGE_PIPELINE_LOADED = False
+IMAGE_PIPELINE_TOOLS: list = []
+
+
+def _ensure_image_pipeline() -> list:
+    global _IMAGE_PIPELINE_LOADED, IMAGE_PIPELINE_TOOLS
+    if not _IMAGE_PIPELINE_LOADED:
+        try:
+            from image_pipeline import IMAGE_PIPELINE_TOOLS as _ipt
+            IMAGE_PIPELINE_TOOLS = _ipt
+        except Exception as _e:
+            IMAGE_PIPELINE_TOOLS = []
+        _IMAGE_PIPELINE_LOADED = True
+    return IMAGE_PIPELINE_TOOLS
+
 # ═════════════════════════════════════════════════════════════════════════════
 # SECTION 0 — CONSTANTS
 # ═════════════════════════════════════════════════════════════════════════════
@@ -2490,13 +2507,17 @@ def detect_pipeline(file_path: str, task_description: str,
       5. Keyword-based fallback on the task description (legacy behaviour, kept
          for plain tabular/spectral datasets with neither structural signal).
     """
-    valid_pipelines = {"image", "spectral", "timeseries_forecast",
+    valid_pipelines = {"image", "image_auto", "spectral", "timeseries_forecast",
                        "timeseries_classify", "tabular"}
     if pipeline_override and pipeline_override.strip().lower() in valid_pipelines:
         return pipeline_override.strip().lower()
 
     if file_path:
-        if Path(file_path).suffix.lower() in {".png",".jpg",".jpeg",".bmp",".tiff",".gif",".zip"}:
+        p = Path(file_path)
+        # A directory of images → image_auto autonomous pipeline
+        if p.is_dir():
+            return "image_auto"
+        if p.suffix.lower() in {".png",".jpg",".jpeg",".bmp",".tiff",".gif",".zip"}:
             # zip could be images or data — check task description
             if Path(file_path).suffix.lower() == ".zip":
                 task_lower = task_description.lower()
@@ -2846,6 +2867,88 @@ namespace — never guess them or the number/names of channels.
    ```
 9. Call ModelExporter(format='torchscript').
    Note: SHAPExplainer not required for image pipeline — Grad-CAM is the XAI artifact.
+""",
+
+"image_auto": """
+### IMAGE AUTO PIPELINE — Autonomous Mode (Decide, Execute, Explain)
+
+You are the Image Analyst. Execute ALL steps in order. Never pause for confirmation.
+Every tool returns JSON — extract path values and pass them to the next tool.
+
+**Step 1 — Inventory.**
+Call LoadImageDataset(image_dir=IMAGE_DIR).
+Extract: manifest_path, manifest_id, work_dir, summary.
+
+**Step 2 — Structure detection.**
+Call DetectDatasetStructure(manifest_path=<from step 1>).
+Extract: structure_path, structure, confidence, classes, reference_folders.
+
+**Step 3 — Duplicate check.**
+Call DetectImageDuplicates(manifest_path=<from step 1>).
+Extract: duplicates_path, n_exact_groups, recommended_split_strategy.
+
+**Step 4 — Run profile.**
+Call DetectRunProfile(manifest_path=<from step 1>).
+Extract: profile_path, resize_strategy, color_mode, batch_size.
+
+**Step 5 — Feature extraction.**
+Call ExtractImageFeatures(manifest_path=<from step 1>, profile_path=<from step 4>).
+If status != 'success', report failure and stop.
+Extract: features_path, index_path, n_extracted, embed_dim.
+
+**Step 6 — Mode selection.**
+Call SelectAnalysisMode(manifest_path=<from step 1>, structure_path=<from step 2>,
+                        mode_override=MODE_OVERRIDE).
+Extract: mode_decision_path, executed_mode.
+
+**Step 7 — Run the selected pipeline branch.**
+
+IF executed_mode == 'unsupervised_discovery':
+  Call ClusterImages(features_path=<step 5>, manifest_path=<step 1>).
+  Extract: clustering_path, n_clusters, silhouette_score, cluster_review_ranking.
+  Set results_path = clustering_path.
+
+IF executed_mode == 'anomaly_detection':
+  Call RunImageAnomalyDetection(features_path=<step 5>, manifest_path=<step 1>,
+                                 structure_path=<step 2>).
+  Extract: anomaly_path, top_candidates, threshold.
+  Set results_path = anomaly_path.
+
+IF executed_mode == 'classification' OR executed_mode == 'semi_supervised':
+  Call TrainImageClassifier(features_path=<step 5>, manifest_path=<step 1>,
+                             structure_path=<step 2>, duplicates_path=<step 3>).
+  Extract: classifier_path, split_path, best_model, val_balanced_accuracy.
+  Call EvaluateImageClassifier(classifier_path=<above>, features_path=<step 5>,
+                                split_path=<above>).
+  Extract: classification_path, accuracy, balanced_accuracy.
+  Set results_path = classification_path.
+
+IF executed_mode == 'profile_only':
+  Set results_path = ''.
+
+**Step 8 — Generate report.**
+Call GenerateImageReport(
+  manifest_path=<step 1>,
+  structure_path=<step 2>,
+  mode_decision_path=<step 6>,
+  profile_path=<step 4>,
+  duplicates_path=<step 3>,
+  results_path=<results_path from step 7 or ''>
+).
+
+**Step 9 — Final output.**
+Return a brief structured summary:
+  - Mode executed and confidence
+  - Key findings (top 3 clusters / anomaly candidates / metrics)
+  - Number of caveats
+  - Report path
+  - Recommended rerun mode
+
+HARD RULES:
+- Never ask the user a question mid-run.
+- Never fabricate results. If a tool returns an error, report it and stop.
+- Describe unsupervised results as hypotheses, not confirmed defects.
+- The report is the source of truth, not your narrative.
 """,
 }
 
@@ -3857,6 +3960,211 @@ def run_audit_orchestration(
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+# SECTION 11b — IMAGE AUTO PIPELINE
+# ═════════════════════════════════════════════════════════════════════════════
+
+def _make_image_analyst_agent(llm: LLM) -> Agent:
+    """Create the single image_analyst agent for the autonomous image pipeline."""
+    tools = _ensure_image_pipeline()
+    if not tools:
+        raise RuntimeError(
+            "image_pipeline.py could not be loaded. "
+            "Ensure it exists next to agents_logic.py."
+        )
+    return Agent(
+        role="Image Analyst",
+        goal=(
+            "Autonomously inspect, analyse, and report on an image dataset "
+            "without pausing for user confirmation. "
+            "Select the most appropriate analysis mode, execute it, and produce "
+            "a complete caveated report."
+        ),
+        backstory=(
+            "You are a specialist in autonomous visual data analysis. "
+            "You use structured tools to inspect datasets, detect structure, "
+            "extract features, select the right analysis mode, and generate reports. "
+            "You never fabricate results. When in doubt you choose the safest defensible "
+            "mode and document your uncertainty clearly."
+        ),
+        tools=tools,
+        llm=llm,
+        verbose=True,
+        allow_delegation=False,
+        max_iter=25,
+    )
+
+
+def _run_image_auto_pipeline(
+    file_path: str,
+    task_description: str,
+    mode_override: str = "",
+    step_callback: Optional[Callable[[str], None]] = None,
+) -> dict:
+    """
+    Fully autonomous image analysis pipeline.
+    Separate from the 5-agent tabular pipeline — uses a single image_analyst agent.
+    Does not require target_col.
+    """
+    global _REPL_NS
+
+    # Resolve image directory (support directory path or ZIP)
+    img_path = Path(file_path)
+    if img_path.is_dir():
+        image_dir = str(img_path.resolve())
+    elif img_path.suffix.lower() == ".zip":
+        # Extract ZIP to a temp subdirectory
+        extract_dir = TEMP_EXPORTS_DIR / f"img_extract_{uuid.uuid4().hex[:8]}"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        import zipfile as _zf
+        with _zf.ZipFile(file_path) as zf:
+            zf.extractall(str(extract_dir))
+        image_dir = str(extract_dir)
+    else:
+        return {
+            "run_id": "aborted", "pipeline": "image_auto",
+            "thoughts": f"Expected an image directory or ZIP file, got: {file_path}",
+            "audit_log": "Aborted — unsupported input for image_auto pipeline.",
+            "log_file": "", "artifacts": [], "leaderboard": [],
+            "uncertainty": {}, "hpo_params": {}, "hpo_value": None,
+            "export_path": "", "zip_path": "", "data_provenance": "unknown",
+            "segment_performance": {}, "feature_extraction_log": [], "n_groups": None,
+            "pipeline_status": "ABORTED",
+        }
+
+    # Clean up previous image_auto subdirs in temp_exports
+    for d in TEMP_EXPORTS_DIR.iterdir():
+        if d.is_dir() and (d.name.startswith("image_") or d.name.startswith("img_extract_")):
+            shutil.rmtree(d, ignore_errors=True)
+
+    # Reset shared namespace
+    _REPL_NS = _init_namespace(file_path, "", "", "", "auto", "", "")
+    _REPL_NS["RESULTS"]["data_provenance"] = "real"
+    _REPL_NS["IMAGE_DIR"] = image_dir
+    _REPL_NS["MODE_OVERRIDE"] = mode_override
+
+    # Register artifact callback — eliminates circular import in image_pipeline
+    try:
+        import image_pipeline as _ip
+        def _collect_artifact(path: str) -> None:
+            arts = _REPL_NS["RESULTS"].setdefault("artifacts", [])
+            if path not in arts:
+                arts.append(path)
+        _ip.register_artifact_callback(_collect_artifact)
+    except Exception:
+        pass
+
+    state   = StateManager()
+    run_rec = RunRecord(state.run_id)
+    RunRecord.recover_stale()
+    run_rec.start({
+        "file_path": file_path,
+        "image_dir": image_dir,
+        "pipeline": "image_auto",
+        "mode_override": mode_override,
+        "model": os.getenv("LLM_PROVIDER", "openai"),
+    })
+
+    llm            = get_llm()
+    image_analyst  = _make_image_analyst_agent(llm)
+    guide          = _PIPELINE_GUIDES.get("image_auto", "")
+    chunks: list   = [
+        f"# Run `{state.run_id}` — **IMAGE_AUTO**\n\n"
+        f"> Image directory: `{image_dir}`\n"
+        f"> Mode override: `{mode_override or '(auto)'}`\n\n"
+        f"> 1 agent: ImageAnalyst\n\n---\n\n"
+    ]
+
+    def _on_step(step: Any) -> None:
+        text = str(step)
+        state.log("agent", "step", text)
+        chunks.append(text)
+        if step_callback:
+            step_callback(text)
+
+    task = Task(
+        description=(
+            f"{guide}\n\n"
+            f"---\n"
+            f"RUNTIME CONTEXT:\n"
+            f"  IMAGE_DIR = {image_dir!r}\n"
+            f"  MODE_OVERRIDE = {mode_override!r}\n"
+            f"  RUN_ID = {state.run_id!r}\n"
+            f"\nUser task: {task_description}\n"
+        ),
+        expected_output=(
+            "Structured summary of: mode selected, key findings (top clusters / "
+            "anomaly scores / metrics), caveat count, report path, and recommended rerun config."
+        ),
+        agent=image_analyst,
+    )
+
+    crew = Crew(
+        agents=[image_analyst],
+        tasks=[task],
+        process=Process.sequential,
+        verbose=True,
+        step_callback=_on_step,
+    )
+
+    pipeline_status = "COMPLETED"
+    try:
+        result       = crew.kickoff()
+        final_output = getattr(result, "raw", str(result))
+    except Exception:
+        final_output    = f"[CREW ERROR]\n{traceback.format_exc()}"
+        pipeline_status = "FAILED_OR_INCOMPLETE"
+        state.log("crew", "error", final_output)
+        chunks.append(f"\n\n{final_output}")
+        if step_callback:
+            step_callback(final_output)
+        run_rec.fail(final_output[:500])
+
+    results_ns = _REPL_NS.get("RESULTS", {})
+    artifacts  = [p for p in results_ns.get("artifacts", []) if Path(p).exists()]
+
+    # Also pick up any PNGs written directly to temp_exports subdirs
+    for d in TEMP_EXPORTS_DIR.iterdir():
+        if d.is_dir() and d.name.startswith("image_"):
+            for png in d.glob("**/*.png"):
+                sp = str(png)
+                if sp not in artifacts:
+                    artifacts.append(sp)
+
+    try:
+        log_file = state.save("image_auto", task_description, final_output, artifacts)
+        zip_path = create_report_zip(state.run_id, final_output)
+    except Exception as _e:
+        log_file = ""
+        zip_path = ""
+        chunks.append(f"\n\n[POST-PROCESSING ERROR] {_e}")
+    finally:
+        run_rec.complete(pipeline_status)
+
+    return {
+        "run_id": state.run_id,
+        "pipeline": "image_auto",
+        "pipeline_status": pipeline_status,
+        "agent_validation": [],
+        "evidence_confirmed": [],
+        "thoughts": "\n\n".join(chunks),
+        "audit_log": final_output,
+        "log_file": log_file,
+        "run_record_path": str(run_rec.path),
+        "artifacts": artifacts,
+        "leaderboard": [],
+        "uncertainty": {},
+        "hpo_params": {},
+        "hpo_value": None,
+        "segment_performance": {},
+        "export_path": "",
+        "zip_path": zip_path,
+        "feature_extraction_log": [],
+        "n_groups": None,
+        "data_provenance": "real",
+    }
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 # SECTION 12 — PUBLIC API
 # ═════════════════════════════════════════════════════════════════════════════
 
@@ -3905,6 +4213,18 @@ def run_analysis(
     """
     global _REPL_NS
 
+    # Detect pipeline early so image_auto can bypass the target_col guard
+    _early_pipeline = detect_pipeline(file_path, task_description,
+                                      group_id_col, ts_task_mode,
+                                      pipeline_override, target_col)
+    if _early_pipeline == "image_auto":
+        return _run_image_auto_pipeline(
+            file_path=file_path,
+            task_description=task_description,
+            mode_override=pipeline_override if pipeline_override not in ("image_auto", "") else "",
+            step_callback=step_callback,
+        )
+
     # Non-interactive guard: target must be explicit; never guess.
     if not target_col.strip() and not interactive:
         return {
@@ -3940,10 +4260,13 @@ def run_analysis(
                                group_id_col, signal_cols, ts_task_mode,
                                segment_eval_cols)
 
-    # Clear temp_exports for this run
+    # Clear temp_exports for this run (files and subdirs from previous runs)
     for f in TEMP_EXPORTS_DIR.glob("*"):
         try:
-            f.unlink()
+            if f.is_file():
+                f.unlink()
+            elif f.is_dir():
+                shutil.rmtree(f, ignore_errors=True)
         except Exception:
             pass
 
