@@ -49,6 +49,8 @@ SAMPLE_TASKS = [
     "Predict the target column using all available features (regression).",
     "Classify images into their defect categories.",
     "Compare linear and non-linear models for binary classification.",
+    "Classify each cycle as OK/NOK using the multiple sensor streams recorded during that cycle, with automatic feature extraction.",
+    "Classify each cycle as OK/NOK from the raw signal streams, and report performance per machine in addition to the overall test accuracy.",
 ]
 
 _CSS = """
@@ -158,22 +160,98 @@ def _scan_artifacts() -> list[str]:
     return sorted(str(p) for p in TEMP_EXPORTS_DIR.glob("*.png") if p.exists())
 
 
-def _detect_pipeline_label(file_obj, task: str) -> str:
+def _norm_ts_mode(ts_task_mode: str) -> str:
+    return (ts_task_mode or "").strip().lower() if ts_task_mode not in (None, "Auto") else ""
+
+
+def _detect_pipeline_label(file_obj, task: str, group_id_col: str = "",
+                           ts_task_mode: str = "", pipeline_override: str = "",
+                           target_col: str = "") -> str:
     p = _path(file_obj)
     if not p:
         return "Upload a file to detect pipeline"
     labels = {"image": "IMAGE (ResNet + Grad-CAM)",
                "spectral": "SPECTRAL (1D-CNN + Hotelling T²)",
-               "timeseries": "TIME-SERIES (LSTM + Conformal)",
+               "timeseries_forecast": "TIME-SERIES FORECAST (LSTM + Conformal)",
+               "timeseries_classify": "TIME-SERIES CLASSIFY (panel/multi-stream → engineered features or multichannel CNN)",
                "tabular": "TABULAR (6-model benchmark + HPO + SHAP)"}
-    return f"Detected: {labels.get(detect_pipeline(p, task or ''), '?')}"
+    override = "" if pipeline_override in (None, "Auto-detect") else pipeline_override
+    detected = detect_pipeline(p, task or "", group_id_col or "",
+                               _norm_ts_mode(ts_task_mode), override or "",
+                               target_col or "")
+    return f"Detected: {labels.get(detected, detected)}"
 
 
 # ═════════════════════════════════════════════════════════════════════════════
 # STREAMING RUNNER (generator — Gradio streams each yield live)
 # ═════════════════════════════════════════════════════════════════════════════
 
+def _format_verified_results(result: dict) -> str:
+    """
+    Renders a 'Verified Results' block from values run_analysis() extracted
+    directly from the Python RESULTS dict — NOT from the agent's own JSON
+    Final Answer text. This exists because the audit's own JSON narration has
+    repeatedly fabricated plausible-but-wrong values for exactly these fields
+    (e.g. segment_performance with machine numbers that don't exist in the
+    dataset), on multiple model sizes, despite explicit anti-fabrication
+    instructions. These values cannot be fabricated the same way, because
+    they're read straight from what the tools actually wrote to RESULTS —
+    they're either genuinely present, or genuinely absent (never invented).
+    """
+    lines = ["\n---\n### ✅ Verified Results (read directly from pipeline state — not agent narration)\n"]
+
+    prov = result.get("data_provenance", "unknown")
+    prov_icon = "✅" if prov == "real" else "❌"
+    lines.append(f"**Data provenance:** {prov_icon} `{prov}`\n")
+
+    leaderboard = result.get("leaderboard") or []
+    if leaderboard:
+        lines.append("**Benchmark leaderboard:**\n")
+        for row in leaderboard[:6]:
+            lines.append(f"- {row}\n")
+    else:
+        lines.append("**Benchmark leaderboard:** _(empty — BenchmarkModels did not run or was refused)_\n")
+
+    unc = result.get("uncertainty") or {}
+    if unc:
+        lines.append(f"\n**Uncertainty (bootstrap CIs):** `{unc}`\n")
+    else:
+        lines.append("\n**Uncertainty:** _(empty — UncertaintyQuantifier did not run)_\n")
+
+    hpo_params = result.get("hpo_params") or {}
+    hpo_value = result.get("hpo_value")
+    if hpo_params:
+        lines.append(f"\n**HPO best params:** `{hpo_params}`" +
+                     (f" | best CV score: `{hpo_value}`" if hpo_value is not None else "") + "\n")
+    else:
+        lines.append("\n**HPO best params:** _(empty — RunHPO did not run)_\n")
+
+    seg_perf = result.get("segment_performance") or {}
+    if seg_perf:
+        lines.append("\n**Per-segment performance (ground truth):**\n")
+        for seg_col, seg_vals in seg_perf.items():
+            lines.append(f"- `{seg_col}`:\n")
+            for seg_key, metrics in seg_vals.items():
+                lines.append(f"  - `{seg_key}`: {metrics}\n")
+    else:
+        lines.append("\n**Per-segment performance:** _(empty — SegmentedPerformanceEvaluator did not "
+                     "run, or SEGMENT_EVAL_COLS was not set. If the audit's own text above shows "
+                     "per-segment numbers but this section is empty, the audit's numbers were NOT "
+                     "verified against real tool output — treat them as unreliable.)_\n")
+
+    export_path = result.get("export_path", "")
+    lines.append(f"\n**Model export path:** {'`' + export_path + '`' if export_path else '_(none found)_'}\n")
+
+    n_groups = result.get("n_groups")
+    if n_groups is not None:
+        lines.append(f"\n**Rows/groups processed:** `{n_groups}`\n")
+
+    return "".join(lines)
+
+
 def _stream(file_obj, task, target_col, datetime_col,
+            group_id_col, signal_cols, ts_task_mode, pipeline_override,
+            segment_eval_cols,
             provider, model, api_key, base_url,
             progress=gr.Progress()):
     """
@@ -202,13 +280,20 @@ def _stream(file_obj, task, target_col, datetime_col,
     tmp.close()
     shutil.copy2(src, tmp.name)
 
-    pipeline = detect_pipeline(tmp.name, task)
+    override = "" if pipeline_override in (None, "Auto-detect") else pipeline_override
+    ts_mode_norm = _norm_ts_mode(ts_task_mode)
+    pipeline = detect_pipeline(tmp.name, task, group_id_col or "",
+                               ts_mode_norm, override or "", target_col or "")
     q: queue.Queue = queue.Queue()
+    panel_line = (f"> Group ID col: `{group_id_col}` | Signal cols: `{signal_cols or 'auto'}` | "
+                  f"TS task mode: `{ts_task_mode or '(auto)'}`\n\n" if group_id_col else "")
+    segment_line = (f"> Segment evaluation: `{segment_eval_cols}`\n\n" if segment_eval_cols else "")
     parts: list[str] = [
         f"# Run started | Pipeline: **{pipeline.upper()}**\n\n"
         f"> 5 agents: BiasDetective → DataArchitect → DLScientist → HPOSpecialist → ModelAuditor\n\n"
         f"> Target col: `{target_col or '(not set)'}` | "
-        f"DateTime col: `{datetime_col or '(not set)'}`\n\n---\n\n"
+        f"DateTime col: `{datetime_col or '(not set)'}`\n\n"
+        f"{panel_line}{segment_line}---\n\n"
     ]
 
     progress(0, desc="Initialising agents…")
@@ -222,6 +307,11 @@ def _stream(file_obj, task, target_col, datetime_col,
                 tmp.name, task,
                 target_col=target_col or "",
                 datetime_col=datetime_col or "",
+                group_id_col=group_id_col or "",
+                signal_cols=signal_cols or "auto",
+                ts_task_mode=ts_mode_norm,
+                pipeline_override=override or "",
+                segment_eval_cols=segment_eval_cols or "",
                 step_callback=_cb,
             )
             q.put(("done", result))
@@ -283,6 +373,7 @@ def _stream(file_obj, task, target_col, datetime_col,
                 f"\n\n---\n\n**Analysis complete.** "
                 f"Run `{result['run_id']}` | Log → `{result['log_file']}`\n"
             )
+            parts.append(_format_verified_results(result))
             artifacts = _scan_artifacts()
             zip_path = result.get("zip_path", "")
             yield ("".join(parts),
@@ -376,6 +467,41 @@ def build_ui() -> gr.Blocks:
                                 placeholder="e.g. timestamp, date, time",
                                 info="Optional. Used to sort and parse time index.")
 
+                        with gr.Group():
+                            gr.Markdown("### Multi-Stream / Panel Time-Series")
+                            gr.Markdown(
+                                "_Fill Group ID in only if your file is LONG format "
+                                "(group_id | time | signal_1..signal_n | target), "
+                                "many rows per cycle. Files where each row already "
+                                "IS one cycle with signals packed into array-string "
+                                "cells (e.g. '{1.2,3.4,...}') are auto-detected — "
+                                "leave Group ID blank for those._")
+                            group_id_col_in = gr.Textbox(
+                                label="Group ID column (cycle / sample / batch)",
+                                placeholder="e.g. cycle_id, batch_id, machine_run_id")
+                            signal_cols_in = gr.Textbox(
+                                label="Signal columns",
+                                value="auto",
+                                placeholder="auto, or comma-separated: temp_global,temp_hot_air,steam_temp,steam_pressure",
+                                info="'auto' detects all numeric non-id/time/target columns.")
+                            ts_task_mode_in = gr.Radio(
+                                choices=["Auto", "Forecast", "Classify"],
+                                value="Auto", label="Time-series task mode",
+                                info="Forecast = predict future values. "
+                                     "Classify = one label per group (e.g. OK/NOK per cycle).")
+                            pipeline_override_in = gr.Dropdown(
+                                choices=["Auto-detect", "tabular", "spectral",
+                                        "timeseries_forecast", "timeseries_classify", "image"],
+                                value="Auto-detect", label="Pipeline override",
+                                info="Force a specific pipeline instead of relying on auto-detection.")
+                            segment_eval_cols_in = gr.Textbox(
+                                label="Segment evaluation column(s)",
+                                placeholder="e.g. machine_number",
+                                info="Also break down final test performance by these "
+                                     "column(s) (e.g. per-machine), on top of the "
+                                     "global metric. Never used as a training feature. "
+                                     "Comma-separate for multiple columns.")
+
                         with gr.Row():
                             run_btn = gr.Button("Run Analysis", variant="primary", scale=3)
                             stop_btn = gr.Button("Stop", variant="stop", scale=1,
@@ -397,13 +523,21 @@ def build_ui() -> gr.Blocks:
                             elem_classes=["thoughts-pane"])
 
                 # Wire pipeline detector
-                file_in.change(_detect_pipeline_label, [file_in, task_in], pipeline_lbl)
-                task_in.change(_detect_pipeline_label, [file_in, task_in], pipeline_lbl)
+                _detect_inputs = [file_in, task_in, group_id_col_in,
+                                  ts_task_mode_in, pipeline_override_in, target_col_in]
+                file_in.change(_detect_pipeline_label, _detect_inputs, pipeline_lbl)
+                task_in.change(_detect_pipeline_label, _detect_inputs, pipeline_lbl)
+                group_id_col_in.change(_detect_pipeline_label, _detect_inputs, pipeline_lbl)
+                ts_task_mode_in.change(_detect_pipeline_label, _detect_inputs, pipeline_lbl)
+                pipeline_override_in.change(_detect_pipeline_label, _detect_inputs, pipeline_lbl)
+                target_col_in.change(_detect_pipeline_label, _detect_inputs, pipeline_lbl)
 
                 # Wire run
                 run_btn.click(
                     fn=_stream,
                     inputs=[file_in, task_in, target_col_in, datetime_col_in,
+                            group_id_col_in, signal_cols_in, ts_task_mode_in, pipeline_override_in,
+                            segment_eval_cols_in,
                             llm_provider, llm_model, api_key_in, base_url_in],
                     outputs=[thoughts_md, status_box, run_btn, stop_btn,
                              # gallery and download on tab 2 and 5 updated via state

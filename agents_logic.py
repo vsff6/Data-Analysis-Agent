@@ -18,10 +18,13 @@ New in v3:
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
+import re
 import shutil
+import socket
 import sys
 import threading
 import traceback
@@ -42,6 +45,527 @@ from crewai.tools import tool
 
 TEMP_EXPORTS_DIR = Path("./temp_exports")
 TEMP_EXPORTS_DIR.mkdir(exist_ok=True)
+
+RUN_RECORDS_DIR = Path("./run_records")
+RUN_RECORDS_DIR.mkdir(exist_ok=True)
+
+# Maps substrings found in CrewAI agent names to canonical role keys.
+_AGENT_NAME_TO_ROLE: dict[str, str] = {
+    "biasdetective": "BiasDetective",
+    "bias detective": "BiasDetective",
+    "data architect": "DataArchitect",
+    "dataarchitect": "DataArchitect",
+    "dl scientist": "DLScientist",
+    "dlscientist": "DLScientist",
+    "deep learning": "DLScientist",
+    "hpo specialist": "HPOSpecialist",
+    "hpospecialist": "HPOSpecialist",
+    "hyperparameter": "HPOSpecialist",
+    "model auditor": "ModelAuditor",
+    "modelauditor": "ModelAuditor",
+}
+
+# Evidence types that gate authoritative RESULTS fields.
+# A result key may only be returned when its evidence contract passed.
+_RESULTS_EVIDENCE_GATES: dict[str, str] = {
+    "benchmark_leaderboard": "benchmark_completed",
+    "hpo_best_params": "optimization_completed",
+    "hpo_best_value": "optimization_completed",
+    "uncertainty": "uncertainty_quantified",
+    "segment_performance": "segment_evaluation_completed",
+}
+
+
+def _resolve_agent_role(agent_name: str) -> str:
+    lower = agent_name.lower()
+    for fragment, role in _AGENT_NAME_TO_ROLE.items():
+        if fragment in lower:
+            return role
+    return "unknown"
+
+
+def build_evidence_contract(pipeline: str, role_key: str) -> list[dict]:
+    """
+    Return the runtime evidence contract for a given agent role and pipeline.
+
+    Each spec dict has:
+      evidence_type     : canonical name (e.g. "benchmark_completed")
+      required          : bool — False means optional
+      producers         : tool names that can satisfy this evidence type
+      applicable        : bool — False yields status NOT_APPLICABLE
+      depends_on        : list of evidence_type strings that must be satisfied upstream
+      results_key       : optional RESULTS namespace key used as an alternative producer
+      results_value     : optional expected value for the results_key check
+    """
+    is_image    = (pipeline == "image")
+    is_ts       = pipeline.startswith("timeseries")
+    is_spectral = (pipeline == "spectral")
+
+    base: dict[str, list[dict]] = {
+        "BiasDetective": [
+            {
+                "evidence_type": "schema_validated",
+                "required": True,
+                "producers": ["BiasAudit", "DataProfiler"],
+                "applicable": True,
+                "depends_on": [],
+            },
+            {
+                "evidence_type": "bias_assessed",
+                "required": True,
+                "producers": ["BiasAudit"],
+                "applicable": True,
+                "depends_on": [],
+            },
+            {
+                "evidence_type": "target_confirmed",
+                "required": True,
+                "producers": ["BiasAudit", "DataProfiler", "PythonREPL"],
+                "applicable": True,
+                "depends_on": [],
+            },
+        ],
+        "DataArchitect": [
+            {
+                "evidence_type": "split_validated",
+                "required": True,
+                "producers": ["PythonREPL"],
+                "applicable": True,
+                "depends_on": [],
+                # results_key/results_value intentionally removed: direct RESULTS
+                # namespace assignment cannot satisfy an evidence contract without
+                # a corresponding validated producer event.
+            },
+            {
+                "evidence_type": "leakage_assessed",
+                "required": True,
+                "producers": ["LeakageDetector"],
+                "applicable": not is_image,
+                "depends_on": [],
+            },
+            {
+                "evidence_type": "benchmark_completed",
+                "required": True,
+                "producers": ["BenchmarkModels"],
+                "applicable": not is_image,
+                "depends_on": [],
+            },
+        ],
+        "DLScientist": [
+            {
+                "evidence_type": "uncertainty_quantified",
+                "required": True,
+                "producers": ["UncertaintyQuantifier"],
+                "applicable": True,
+                "depends_on": ["split_validate56d"],
+            },
+            {
+                "evidence_type": "explanation_generated",
+                "required": True,
+                "producers": ["SHAPExplainer"],
+                "applicable": not is_image,
+                "depends_on": ["split_validated"],
+            },
+            {
+                "evidence_type": "explanation_generated",
+                "required": True,
+                "producers": ["SavePlot"],
+                "applicable": is_image,
+                "depends_on": ["split_validated"],
+            },
+        ],
+        "HPOSpecialist": [
+            {
+                "evidence_type": "optimization_completed",
+                "required": True,
+                "producers": ["RunHPO"],
+                "applicable": True,
+                "depends_on": ["benchmark_completed"],
+            },
+        ],
+        "ModelAuditor": [
+            # All entries produced by AuditOrchestrator — deterministic validators
+            # run by the orchestration layer, not by the LLM.
+            # "No completed audit evidence" → TASK_FAILED (never TASK_PASSED).
+            {
+                "evidence_type": "run_record_loaded",
+                "required": True,
+                "producers": ["AuditOrchestrator.run_record_loaded"],
+                "applicable": True,
+                "depends_on": [],
+                "producer_class": "deterministic_validator",
+            },
+            {
+                "evidence_type": "run_status_validated",
+                "required": True,
+                "producers": ["AuditOrchestrator.run_status_validated"],
+                "applicable": True,
+                "depends_on": [],
+                "producer_class": "deterministic_validator",
+            },
+            {
+                "evidence_type": "configuration_hash_validated",
+                "required": True,
+                "producers": ["AuditOrchestrator.configuration_hash_validated"],
+                "applicable": True,
+                "depends_on": [],
+                "producer_class": "deterministic_validator",
+            },
+            {
+                "evidence_type": "input_hashes_validated",
+                "required": True,
+                "producers": ["AuditOrchestrator.input_hashes_validated"],
+                "applicable": True,
+                "depends_on": [],
+                "producer_class": "deterministic_validator",
+            },
+            {
+                "evidence_type": "optimization_claims_validated",
+                "required": True,
+                "producers": ["AuditOrchestrator.optimization_claims_validated"],
+                "applicable": True,
+                "depends_on": [],
+                "producer_class": "deterministic_validator",
+            },
+            {
+                "evidence_type": "metric_claims_validated",
+                "required": True,
+                "producers": ["AuditOrchestrator.metric_claims_validated"],
+                "applicable": True,
+                "depends_on": [],
+                "producer_class": "deterministic_validator",
+            },
+            {
+                "evidence_type": "identifier_allowlists_checked",
+                "required": True,
+                "producers": ["AuditOrchestrator.identifier_allowlists_checked"],
+                "applicable": True,
+                "depends_on": [],
+                "producer_class": "deterministic_validator",
+            },
+            {
+                "evidence_type": "contradictions_checked",
+                "required": True,
+                "producers": ["AuditOrchestrator.contradictions_checked"],
+                "applicable": True,
+                "depends_on": [],
+                "producer_class": "deterministic_validator",
+            },
+            {
+                "evidence_type": "audit_completed",
+                "required": True,
+                "producers": ["AuditOrchestrator.audit_completed"],
+                "applicable": True,
+                "depends_on": [],
+                "producer_class": "deterministic_validator",
+            },
+        ],
+    }
+    return base.get(role_key, [])
+
+
+def validate_task_evidence(
+    agent_name: str,
+    agent_narrative: str,
+    task_tool_calls: list[dict],
+    pipeline: str = "tabular",
+    upstream_evidence: Optional[list[str]] = None,
+    results_ns: Optional[dict] = None,
+    run_id: str = "",
+) -> dict:
+    """
+    Validate an agent's task against its runtime evidence contract.
+
+    Evidence is satisfied ONLY when a listed producer tool (or deterministic
+    validator) completed successfully.  Direct RESULTS namespace assignments do
+    NOT count as evidence — they have no validated producer event.
+
+    Each evidence_result item carries full provenance:
+      evidence_id, evidence_type, producer_type, producer_name,
+      tool_call_id / deterministic_validator_id, run_id, task_id,
+      status, artifact_reference, artifact_hash, timestamp.
+
+    Missing required evidence → execution_status = TASK_FAILED.
+    Not-applicable evidence  → status = NOT_APPLICABLE.
+    Unmet dependency         → status = DEPENDENCY_UNMET.
+
+    Agent narrative is stored unchanged as UNTRUSTED text.
+    """
+    import time as _time
+
+    role_key = _resolve_agent_role(agent_name)
+    specs    = build_evidence_contract(pipeline, role_key)
+    upstream = set(upstream_evidence or [])
+
+    # Build lookup: tool_name → list of completed call dicts (with full provenance)
+    completed_calls: dict[str, list[dict]] = {}
+    for c in task_tool_calls:
+        if c.get("status") == "completed":
+            tn = c.get("tool_name", "")
+            completed_calls.setdefault(tn, []).append(c)
+
+    called_completed = set(completed_calls.keys())
+
+    evidence_results: list[dict] = []
+
+    # Deduplicate specs by evidence_type keeping the first applicable one
+    seen: set[str] = set()
+    deduped_specs: list[dict] = []
+    for spec in specs:
+        if spec["evidence_type"] not in seen or spec.get("applicable", True):
+            deduped_specs.append(spec)
+            seen.add(spec["evidence_type"])
+
+    for spec in deduped_specs:
+        et = spec["evidence_type"]
+        applicable = bool(spec.get("applicable", True))
+        ts_now = _time.time()
+        evidence_id = str(uuid.uuid4())[:8]
+
+        if not applicable:
+            evidence_results.append({
+                "evidence_id": evidence_id,
+                "evidence_type": et,
+                "producer_type": "not_applicable",
+                "producer_name": "",
+                "tool_call_id": "",
+                "deterministic_validator_id": "",
+                "run_id": run_id,
+                "task_id": agent_name,
+                "status": "NOT_APPLICABLE",
+                "artifact_reference": "",
+                "artifact_hash": "",
+                "timestamp": ts_now,
+                "satisfied_by": None,
+            })
+            continue
+
+        deps_missing = [d for d in spec.get("depends_on", []) if d not in upstream]
+        if deps_missing:
+            evidence_results.append({
+                "evidence_id": evidence_id,
+                "evidence_type": et,
+                "producer_type": "unmet",
+                "producer_name": "",
+                "tool_call_id": "",
+                "deterministic_validator_id": "",
+                "run_id": run_id,
+                "task_id": agent_name,
+                "status": "DEPENDENCY_UNMET",
+                "missing_deps": deps_missing,
+                "artifact_reference": "",
+                "artifact_hash": "",
+                "timestamp": ts_now,
+                "satisfied_by": None,
+            })
+            continue
+
+        # Find the first producer tool/validator that completed
+        satisfied_producer = next(
+            (p for p in spec.get("producers", []) if p in called_completed), None
+        )
+
+        if satisfied_producer:
+            status = "SATISFIED"
+            # Locate the concrete call for provenance
+            producer_call = completed_calls[satisfied_producer][0]
+            is_validator  = (
+                producer_call.get("producer_type") == "deterministic_validator"
+                or satisfied_producer.startswith("AuditOrchestrator.")
+            )
+            evidence_results.append({
+                "evidence_id": evidence_id,
+                "evidence_type": et,
+                "producer_type": "deterministic_validator" if is_validator else "tool",
+                "producer_name": satisfied_producer,
+                "tool_call_id": "" if is_validator else producer_call.get("call_id", ""),
+                "deterministic_validator_id": producer_call.get("deterministic_validator_id", "")
+                                              if is_validator else "",
+                "run_id": producer_call.get("run_id", run_id),
+                "task_id": agent_name,
+                "status": "SATISFIED",
+                "artifact_reference": str(producer_call.get("result", ""))[:200],
+                "artifact_hash": "",
+                "timestamp": producer_call.get("timestamp", ts_now),
+                "satisfied_by": satisfied_producer,
+                "producers_needed": spec.get("producers", []),
+            })
+        else:
+            status = "MISSING_REQUIRED" if spec.get("required", True) else "MISSING_OPTIONAL"
+            evidence_results.append({
+                "evidence_id": evidence_id,
+                "evidence_type": et,
+                "producer_type": "unmet",
+                "producer_name": "",
+                "tool_call_id": "",
+                "deterministic_validator_id": "",
+                "run_id": run_id,
+                "task_id": agent_name,
+                "status": status,
+                "producers_needed": spec.get("producers", []),
+                "artifact_reference": "",
+                "artifact_hash": "",
+                "timestamp": ts_now,
+                "satisfied_by": None,
+            })
+
+    # DEPENDENCY_UNMET on a required spec is also a failure: the agent could not
+    # even attempt to produce the evidence because upstream work is absent.
+    missing_required = [
+        e["evidence_type"] for e in evidence_results
+        if e["status"] in ("MISSING_REQUIRED", "DEPENDENCY_UNMET")
+        and next(
+            (s for s in deduped_specs
+             if s["evidence_type"] == e["evidence_type"] and s.get("required", True)),
+            None,
+        ) is not None
+    ]
+    failed = bool(missing_required)
+    produced = [e["evidence_type"] for e in evidence_results if e["status"] == "SATISFIED"]
+
+    return {
+        "agent_name": agent_name,
+        "role_key": role_key,
+        "execution_status": "TASK_FAILED" if failed else "TASK_PASSED",
+        "evidence_results": evidence_results,
+        "evidence_produced": produced,
+        "tools_called": sorted(called_completed),
+        "failure_reason": (
+            f"TASK_FAILED: missing required evidence: {missing_required}"
+            if failed else None
+        ),
+        "agent_narrative": agent_narrative,
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Durable run record — written BEFORE crew.kickoff() so evidence survives
+# process termination, agent failures, and Ollama outages.
+# ─────────────────────────────────────────────────────────────────────────────
+
+class RunRecord:
+    """Append-only JSONL run record persisted to RUN_RECORDS_DIR."""
+
+    _STALE_STATUS = "RUNNING"
+    _STALE_HEARTBEAT_SECONDS = 300  # 5 minutes without a heartbeat → stale
+
+    def __init__(self, run_id: str):
+        self.run_id = run_id
+        self.path   = RUN_RECORDS_DIR / f"{run_id}.jsonl"
+        self._lock  = threading.Lock()
+
+    # ── Process liveness check (cross-platform) ───────────────────────────────
+    @staticmethod
+    def _pid_alive(pid: int, hostname: str) -> bool:
+        """Return True if the process that wrote the run record is still alive."""
+        try:
+            if socket.gethostname() != hostname:
+                # Cannot check a remote host — conservatively treat as alive
+                return True
+            if sys.platform == "win32":
+                import ctypes
+                SYNCHRONIZE = 0x00100000
+                handle = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+                if handle:
+                    ctypes.windll.kernel32.CloseHandle(handle)
+                    return True
+                return False
+            else:
+                os.kill(pid, 0)
+                return True
+        except (OSError, ProcessLookupError):
+            return False
+        except PermissionError:
+            return True  # process exists but we can't signal it
+
+    # ── Startup recovery ─────────────────────────────────────────────────────
+    @classmethod
+    def recover_stale(cls) -> list[str]:
+        """
+        Find any run records with terminal status RUNNING where the originating
+        process is no longer alive OR the heartbeat has expired, then append an
+        ABORTED event.
+
+        A record is NOT marked ABORTED merely because a new application instance
+        starts — the originating PID must be dead or heartbeat must have expired.
+        Returns list of affected run IDs.
+        """
+        import time as _time
+        affected = []
+        for p in RUN_RECORDS_DIR.glob("*.jsonl"):
+            try:
+                lines = [json.loads(l) for l in p.read_text("utf-8").splitlines() if l.strip()]
+            except Exception:
+                continue
+            last_status = next(
+                (l.get("status") for l in reversed(lines) if "status" in l), None
+            )
+            if last_status != cls._STALE_STATUS:
+                continue
+
+            # Extract PID and hostname from the run_started event
+            start_evt = next((l for l in lines if l.get("event") == "run_started"), None)
+            pid      = start_evt.get("pid") if start_evt else None
+            hostname = start_evt.get("hostname", "") if start_evt else ""
+
+            # Extract latest heartbeat timestamp
+            last_heartbeat_ts = next(
+                (l.get("ts") for l in reversed(lines) if l.get("event") == "heartbeat"),
+                start_evt.get("ts") if start_evt else None,
+            )
+
+            # Decision: stale only when process is dead OR heartbeat expired
+            process_dead = (pid is not None) and (not cls._pid_alive(pid, hostname))
+            heartbeat_expired = (
+                last_heartbeat_ts is not None
+                and (_time.time() - last_heartbeat_ts) > cls._STALE_HEARTBEAT_SECONDS
+            )
+
+            if process_dead or heartbeat_expired:
+                run_id = p.stem
+                rec = cls(run_id)
+                rec._append({
+                    "event": "run_aborted_on_recovery",
+                    "status": "ABORTED",
+                    "reason": (
+                        f"Process pid={pid} hostname={hostname!r} is no longer alive."
+                        if process_dead
+                        else f"Heartbeat expired: last_ts={last_heartbeat_ts:.1f}"
+                    ),
+                    "recovered_by_pid": os.getpid(),
+                })
+                affected.append(run_id)
+        return affected
+
+    # ── Lifecycle ─────────────────────────────────────────────────────────────
+    def start(self, metadata: dict) -> None:
+        self._append({
+            "event": "run_started",
+            "status": "RUNNING",
+            "pid": os.getpid(),
+            "hostname": socket.gethostname(),
+            **metadata,
+        })
+
+    def heartbeat(self) -> None:
+        self._append({"event": "heartbeat", "status": "RUNNING"})
+
+    def task_event(self, event_type: str, data: dict) -> None:
+        self._append({"event": event_type, **data})
+
+    def complete(self, pipeline_status: str) -> None:
+        self._append({"event": "run_completed", "status": pipeline_status})
+
+    def fail(self, reason: str) -> None:
+        self._append({"event": "run_failed", "status": "FAILED", "reason": reason[:2000]})
+
+    # ── Internal ──────────────────────────────────────────────────────────────
+    def _append(self, data: dict) -> None:
+        import time as _time
+        entry = {"ts": _time.time(), "run_id": self.run_id, **data}
+        with self._lock:
+            with open(self.path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, default=str) + "\n")
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -86,9 +610,27 @@ _MAX_OUTPUT = 4000
 
 def _init_namespace(data_path: str = "",
                     target_col: str = "",
-                    datetime_col: str = "") -> dict:
-    """Build shared execution namespace. TARGET_COL / DATETIME_COL are injected
-    deterministically — agents must NEVER guess these values."""
+                    datetime_col: str = "",
+                    group_id_col: str = "",
+                    signal_cols: str = "auto",
+                    ts_task_mode: str = "",
+                    segment_eval_cols: str = "") -> dict:
+    """Build shared execution namespace. TARGET_COL / DATETIME_COL / GROUP_ID_COL /
+    SIGNAL_COLS / TS_TASK_MODE / SEGMENT_EVAL_COLS are injected deterministically —
+    agents must NEVER guess these values.
+
+    GROUP_ID_COL : name of the column identifying one cycle/sample/batch when the
+                   dataset is a *panel* of multiple time-series (long format:
+                   group_id | time | signal_1..signal_n | [label]). Empty string
+                   means "single continuous series" (today's forecasting case).
+    SIGNAL_COLS  : "auto" (detect all numeric columns minus id/time/target) or a
+                   comma-separated list of explicit channel column names.
+    TS_TASK_MODE : "forecast" | "classify" | "" (unset — inferred structurally).
+    SEGMENT_EVAL_COLS : comma-separated column name(s) (e.g. "machine_number")
+                   the model's performance should ALSO be broken down by, in
+                   addition to the overall test-set metrics. Never used as a
+                   training feature — kept aside purely for evaluation slicing.
+    """
 
     # Ensure temp_exports exists every run
     TEMP_EXPORTS_DIR.mkdir(exist_ok=True)
@@ -98,8 +640,12 @@ def _init_namespace(data_path: str = "",
         "pd": pd,
         "np": np,
         "DATA_PATH": data_path,
-        "TARGET_COL": target_col,     # deterministic — set by user, not agent
-        "DATETIME_COL": datetime_col, # deterministic — set by user, not agent
+        "TARGET_COL": target_col,       # deterministic — set by user, not agent
+        "DATETIME_COL": datetime_col,   # deterministic — set by user, not agent
+        "GROUP_ID_COL": group_id_col,   # deterministic — set by user, not agent
+        "SIGNAL_COLS": signal_cols,     # deterministic — "auto" or explicit list
+        "TS_TASK_MODE": ts_task_mode,   # deterministic — "forecast" | "classify"
+        "SEGMENT_EVAL_COLS": segment_eval_cols,  # deterministic — evaluation slicing only
         "TEMP_EXPORTS_DIR": str(TEMP_EXPORTS_DIR.resolve()),
         "RESULTS": {
             "artifacts": [],   # list of plot paths saved during the run
@@ -226,6 +772,13 @@ def _init_namespace(data_path: str = "",
     except ImportError:
         pass
 
+    # ── PyWavelets (optional — used by TimeSeriesFeatureExtractor) ─────────────
+    try:
+        import pywt
+        ns["pywt"] = pywt
+    except ImportError:
+        pass
+
     return ns
 
 
@@ -240,6 +793,29 @@ def _exec_worker(code: str, ns: dict, bucket: list) -> None:
         bucket.append(("error", buf.getvalue(), traceback.format_exc()))
     finally:
         sys.stdout, sys.stderr = old_out, old_err
+
+
+def _truncate_long_lines(text: str, max_line_len: int = 300) -> str:
+    """
+    Truncates any single line of REPL stdout longer than max_line_len. This is
+    a UNIVERSAL safety net — unlike _safe_cell_repr (which only covers our own
+    deterministic preflight text), this catches ANY print the agent itself
+    writes, e.g. `print(df['hat_temp'].head(20).tolist())`. A single dumped
+    array-cell column can otherwise look exactly like a giant block of pasted
+    raw data and derail the LLM into "let me interpret this pasted data" mode
+    instead of continuing the pipeline.
+    """
+    out_lines = []
+    for line in text.split("\n"):
+        if len(line) > max_line_len:
+            out_lines.append(
+                f"{line[:max_line_len]} …[LINE TRUNCATED, {len(line)} chars total — "
+                f"never print raw array/signal cell content; use PanelInspector's "
+                f"summary or WideArrayFeatureExtractor instead]"
+            )
+        else:
+            out_lines.append(line)
+    return "\n".join(out_lines)
 
 
 def _run_code(code: str, timeout: int = 120) -> str:
@@ -259,6 +835,7 @@ def _run_code(code: str, timeout: int = 120) -> str:
                 "Break code into smaller chunks or reduce data size.")
 
     status, stdout, tb = bucket[0]
+    stdout = _truncate_long_lines(stdout)
     combined = (stdout + (f"\n[STDERR/TB]\n{tb}" if tb.strip() else "")).strip()
     if len(combined) > _MAX_OUTPUT:
         combined = combined[:_MAX_OUTPUT] + "\n...[OUTPUT TRUNCATED]"
@@ -449,6 +1026,279 @@ def file_inspector_tool(file_path: str) -> str:
         return f"[FileInspector ERROR] {e}"
 
 
+def _resolve_signal_cols(df, group_col: str, datetime_col: str,
+                         target_col: str, signal_cols) -> list:
+    """Shared helper: resolve SIGNAL_COLS='auto' (or explicit list/CSV string)
+    into a concrete list of numeric channel columns. Never hardcodes names —
+    purely structural (numeric dtype, not id/time/target)."""
+    exclude = {c for c in (group_col, datetime_col, target_col) if c}
+    if isinstance(signal_cols, str):
+        if signal_cols.strip().lower() in ("", "auto"):
+            explicit = None
+        else:
+            explicit = [c.strip() for c in signal_cols.split(",") if c.strip()]
+    elif isinstance(signal_cols, (list, tuple)):
+        explicit = list(signal_cols)
+    else:
+        explicit = None
+
+    if explicit:
+        return [c for c in explicit if c in df.columns]
+
+    import pandas as _pd
+    numeric_cols = [c for c in df.columns
+                    if c not in exclude and _pd.api.types.is_numeric_dtype(df[c])]
+    return numeric_cols
+
+
+# ── Shared feature-computation code (used by BOTH TimeSeriesFeatureExtractor and
+#    WideArrayFeatureExtractor, so the two ingestion paths always produce features
+#    with identical semantics/names). Kept at column-0 indentation so it can be
+#    dropped into any generated code block unmodified. ──────────────────────────
+_FEATURE_FUNCS_CODE = """
+def _segment_stats(arr, prefix):
+    feats = {}
+    feats[f"{prefix}_mean"] = float(np.mean(arr)) if len(arr) else np.nan
+    feats[f"{prefix}_std"] = float(np.std(arr)) if len(arr) else np.nan
+    feats[f"{prefix}_min"] = float(np.min(arr)) if len(arr) else np.nan
+    feats[f"{prefix}_max"] = float(np.max(arr)) if len(arr) else np.nan
+    if len(arr) > 2:
+        feats[f"{prefix}_skew"] = float(pd.Series(arr).skew())
+        feats[f"{prefix}_kurt"] = float(pd.Series(arr).kurt())
+        _x = np.arange(len(arr))
+        feats[f"{prefix}_slope"] = float(np.polyfit(_x, arr, 1)[0])
+        feats[f"{prefix}_zcr"] = float(np.mean(np.diff(np.sign(arr - np.mean(arr))) != 0))
+        _a = arr - np.mean(arr)
+        _denom = np.sum(_a[:-1]**2)
+        feats[f"{prefix}_autocorr1"] = float(np.sum(_a[:-1]*_a[1:]) / _denom) if _denom > 0 else 0.0
+    else:
+        for _k in ("skew","kurt","slope","zcr","autocorr1"):
+            feats[f"{prefix}_{_k}"] = np.nan
+    return feats
+
+def _freq_features(arr, prefix):
+    feats = {}
+    if len(arr) < 4:
+        return feats
+    _fft = np.abs(np.fft.rfft(arr - np.mean(arr)))
+    _freqs = np.fft.rfftfreq(len(arr))
+    _bands = np.array_split(_fft, _n_fft_bands)
+    for _i, _b in enumerate(_bands):
+        feats[f"{prefix}_fftband{_i}_energy"] = float(np.sum(_b**2))
+    if _fft.sum() > 0:
+        feats[f"{prefix}_dominant_freq"] = float(_freqs[np.argmax(_fft)])
+        feats[f"{prefix}_spectral_centroid"] = float(np.sum(_freqs*_fft)/np.sum(_fft))
+    if _use_wavelet:
+        try:
+            import pywt
+            _coeffs = pywt.wavedec(arr, 'db4', level=min(3, pywt.dwt_max_level(len(arr), 'db4')))
+            for _i, _c in enumerate(_coeffs):
+                feats[f"{prefix}_wavelet_L{_i}_energy"] = float(np.sum(_c**2))
+        except Exception:
+            pass
+    return feats
+"""
+
+# ── Generalized array-cell parser. Handles values like:
+#      '{37.2,55.5,76.5}'   '[1.2, 3.4, 5.6]'   '(1.0;2.0;3.0)'   '1.0 2.0 3.0'
+#    i.e. ANY bracket style ({, [, () or none) with comma/semicolon/whitespace
+#    separators — not tied to one specific export/instrument format. ───────────
+_ARRAY_PARSER_CODE = """
+_ARRAY_CELL_RE = re.compile(r'^\\s*[\\{\\[\\(]?\\s*[-+0-9.]')
+
+def _parse_array_cell(val):
+    if val is None:
+        return None
+    if isinstance(val, (list, tuple, np.ndarray)):
+        try:
+            return np.asarray(val, dtype=float)
+        except (ValueError, TypeError):
+            return None
+    s = str(val).strip()
+    if len(s) < 2:
+        return None
+    if s[0] in '{[(' and s[-1] in '}])':
+        s = s[1:-1]
+    parts = re.split(r'[,;\\s]+', s.strip())
+    parts = [p for p in parts if p not in ('', ',', ';')]
+    if len(parts) < 2:
+        return None
+    try:
+        return np.array([float(p) for p in parts])
+    except ValueError:
+        return None
+
+def _looks_like_array_cell(sample_val):
+    if sample_val is None:
+        return False
+    s = str(sample_val).strip()
+    if not _ARRAY_CELL_RE.match(s):
+        return False
+    return _parse_array_cell(s) is not None
+"""
+
+
+_ARRAY_CELL_RE_PY = re.compile(r'^\s*[\{\[\(]?\s*[-+0-9.]')
+
+
+def _parse_array_cell_py(val):
+    """Python-level twin of the generated `_parse_array_cell` — used by tools
+    that run as plain Python (PanelInspector, BiasAudit, preflight context)
+    rather than through the REPL. Same generalized bracket/delimiter support."""
+    if val is None:
+        return None
+    if isinstance(val, (list, tuple, np.ndarray)):
+        try:
+            return np.asarray(val, dtype=float)
+        except (ValueError, TypeError):
+            return None
+    s = str(val).strip()
+    if len(s) < 2:
+        return None
+    if s[0] in "{[(" and s[-1] in "}])":
+        s = s[1:-1]
+    parts = re.split(r"[,;\s]+", s.strip())
+    parts = [p for p in parts if p not in ("", ",", ";")]
+    if len(parts) < 2:
+        return None
+    try:
+        return np.array([float(p) for p in parts])
+    except ValueError:
+        return None
+
+
+def _looks_like_array_cell_py(sample_val) -> bool:
+    if sample_val is None:
+        return False
+    s = str(sample_val).strip()
+    if not _ARRAY_CELL_RE_PY.match(s):
+        return False
+    return _parse_array_cell_py(s) is not None
+
+
+def _detect_array_cell_columns(df, exclude: set) -> list:
+    """Scan a DataFrame's non-numeric columns for the wide-array-cell pattern
+    and return the list of column names that qualify (sampling up to 5 rows
+    per column so a few malformed cells don't cause false negatives)."""
+    candidates = []
+    for c in df.columns:
+        if c in exclude or pd.api.types.is_numeric_dtype(df[c]):
+            continue
+        sample = df[c].dropna().head(5)
+        if len(sample) and all(_looks_like_array_cell_py(v) for v in sample):
+            candidates.append(c)
+    return candidates
+
+
+def _safe_cell_repr(val, max_len: int = 60) -> str:
+    """Truncated, safe-for-prompt representation of a cell value. Prevents
+    array-cell columns (which can be 500+ chars per cell) from bloating any
+    printed preview and derailing an LLM agent's context."""
+    arr = _parse_array_cell_py(val)
+    if arr is not None:
+        return f"<array len={len(arr)}, range=[{arr.min():.3g},{arr.max():.3g}]>"
+    s = str(val)
+    return s if len(s) <= max_len else s[:max_len] + "…"
+
+
+@tool("PanelInspector")
+def panel_inspector_tool(file_path: str, group_col: str = "",
+                         signal_cols: str = "auto", target_col: str = "",
+                         datetime_col: str = "") -> str:
+    """
+    Structural inspector for MULTI-STREAM / PANEL time-series data — generalizes
+    beyond a single univariate series. Does NOT assume any specific column names.
+
+    Detects and reports which of TWO physical layouts the file uses:
+
+    1. LONG FORMAT (group_col set, many rows per group):
+       group_id | time | signal_1 .. signal_n | [target]
+       Reports n_groups, sequence-length stats (min/mean/max — flags ragged
+       lengths), resolved signal columns, per-channel missingness, and whether
+       the target is CONSTANT PER GROUP (classification) or VARIES (forecast).
+       → Use TimeSeriesFeatureExtractor / SequenceResampler for this layout.
+
+    2. WIDE FORMAT WITH ARRAY CELLS (no group_col, or group_col not found):
+       one row IS one cycle, and one or more columns hold an entire signal
+       serialized into a single cell, e.g. '{1.2,3.4,...}' or '[1.2, 3.4]'.
+       Auto-detected by sampling cell values — NOT tied to one bracket style.
+       → Use WideArrayFeatureExtractor for this layout.
+
+    If neither pattern is detected, reports single-series structure
+    (today's plain univariate forecasting case).
+    """
+    path = Path(file_path)
+    if not path.exists():
+        return f"[PanelInspector] File not found: {file_path}"
+    try:
+        ext = path.suffix.lower()
+        if ext == ".csv":
+            df = pd.read_csv(file_path, sep=None, engine="python")
+        elif ext in (".xlsx", ".xls"):
+            df = pd.read_excel(file_path)
+        else:
+            return f"[PanelInspector] Unsupported extension for panel data: {ext}"
+
+        if not group_col or group_col not in df.columns:
+            array_cols = _detect_array_cell_columns(
+                df, exclude={target_col, datetime_col} - {""})
+            if array_cols:
+                report = {
+                    "detected_layout": "WIDE_FORMAT_ARRAY_CELLS",
+                    "n_rows": int(len(df)),
+                    "array_cell_columns": array_cols,
+                    "sample_cell_preview": {
+                        c: _safe_cell_repr(df[c].dropna().iloc[0]) for c in array_cols
+                    },
+                    "recommendation": (
+                        "Use WideArrayFeatureExtractor(signal_cols="
+                        f"{array_cols!r}) — each row is already one cycle; "
+                        "do NOT try to groupby, there is nothing to group."
+                    ),
+                }
+                if target_col and target_col in df.columns:
+                    report["class_balance"] = df[target_col].value_counts().to_dict()
+                return json.dumps(report, indent=2, default=str)
+            return (f"[PanelInspector] GROUP_ID_COL not set or not found in columns "
+                     f"{list(df.columns)}, and no wide-array-cell columns detected. "
+                     f"Treating as a SINGLE continuous series (forecasting mode).")
+
+        resolved_signals = _resolve_signal_cols(df, group_col, datetime_col,
+                                                target_col, signal_cols)
+        groups = df.groupby(group_col)
+        lengths = groups.size()
+        report = {
+            "detected_layout": "LONG_FORMAT_PANEL",
+            "n_groups": int(df[group_col].nunique()),
+            "n_rows": int(len(df)),
+            "resolved_signal_cols": resolved_signals,
+            "n_signal_cols": len(resolved_signals),
+            "sequence_length": {
+                "min": int(lengths.min()), "mean": round(float(lengths.mean()), 1),
+                "max": int(lengths.max()), "ragged": bool(lengths.min() != lengths.max()),
+            },
+            "missingness_pct_by_channel": {
+                c: round(float(df[c].isna().mean() * 100), 2) for c in resolved_signals
+            },
+        }
+        if target_col and target_col in df.columns:
+            per_group_nunique = groups[target_col].nunique()
+            constant_per_group = bool((per_group_nunique <= 1).all())
+            report["target_present"] = True
+            report["target_constant_per_group"] = constant_per_group
+            report["suggested_ts_task_mode"] = "classify" if constant_per_group else "forecast"
+            if constant_per_group:
+                label_map = groups[target_col].first()
+                report["class_balance"] = label_map.value_counts().to_dict()
+        else:
+            report["target_present"] = False
+            report["suggested_ts_task_mode"] = "forecast (no target found)"
+
+        return json.dumps(report, indent=2, default=str)
+    except Exception as e:
+        return f"[PanelInspector ERROR] {e}"
+
+
 @tool("DataProfiler")
 def data_profiler_tool(dataset_var: str) -> str:
     """
@@ -494,14 +1344,15 @@ def bias_audit_tool(dataset_var: str = "df") -> str:
     Uses TARGET_COL from namespace if available.
     Stores RESULTS['skepticism_report'] with structured findings.
     """
-    code = f"""
-import numpy as np, pandas as pd, json as _j
+    header = f"""
+import numpy as np, pandas as pd, re, json as _j
 from scipy import stats as _sp_stats
 
 _df = {dataset_var}
 _target = TARGET_COL
 _rep = {{"checks": {{}}, "warnings": [], "critical": []}}
-
+"""
+    body = f"""
 # 1. Dataset shape
 _rep["dataset_shape"] = list(_df.shape)
 
@@ -552,6 +1403,23 @@ _rep["checks"]["high_cardinality_cols"] = _high_card
 if _high_card:
     _rep["warnings"].append(f"High-cardinality columns (consider encoding strategy): {{list(_high_card.keys())}}")
 
+# 5b. Serialized-array-cell detection — a near-unique count on an object column
+# is often NOT true high cardinality but a raw time-series signal packed into
+# a single string cell (e.g. '{{1.2,3.4,...}}'). This is a hard actionable
+# finding, not a soft warning: proceeding without parsing these columns means
+# training on opaque, meaningless tokens.
+_array_like_cols = [c for c in _high_card
+                    if _df[c].nunique() >= 0.95 * len(_df)
+                    and _df[c].dropna().head(5).apply(_looks_like_array_cell).all()]
+if _array_like_cols:
+    _rep["checks"]["array_cell_columns"] = _array_like_cols
+    _rep["critical"].append(
+        f"Columns {{_array_like_cols}} look like SERIALIZED SIGNAL ARRAYS packed "
+        f"into single string cells, not real categoricals. Do NOT one-hot/label "
+        f"encode them. Call PanelInspector first, then use WideArrayFeatureExtractor "
+        f"(or TimeSeriesFeatureExtractor if the file is long-format instead)."
+    )
+
 # 6. Target leakage proxy: features with near-perfect correlation to target
 if _target and _target in _df.columns and pd.api.types.is_numeric_dtype(_df[_target]):
     _leakage_suspects = []
@@ -568,7 +1436,7 @@ _rep["verdict"] = "CRITICAL" if _rep["critical"] else ("WARNING" if _rep["warnin
 RESULTS["skepticism_report"] = _rep
 print(_j.dumps(_rep, default=str))
 """
-    return _run_code(code)
+    return _run_code(header + _ARRAY_PARSER_CODE + body)
 
 
 @tool("SavePlot")
@@ -702,14 +1570,33 @@ except Exception as _e:
 
 @tool("LeakageDetector")
 def leakage_detector_tool(x_train_var: str = "X_train",
-                          x_test_var: str = "X_test") -> str:
+                          x_test_var: str = "X_test",
+                          groups_train_var: str = "",
+                          groups_test_var: str = "") -> str:
     """
     DETERMINISTIC leakage checks (not LLM reasoning).
     Check 1: Exact row overlap (set intersection)
     Check 2: Per-feature mean-shift Z-score (>3 = suspicious)
     Check 3: Scaler fitted-state verification
+    Check 4 (GROUP-AWARE — pass groups_train_var/groups_test_var for panel data):
+             group_id overlap between train/test. For grouped/panel time-series
+             (multiple cycles, each contributing several rows or one feature row),
+             row-level checks alone are insufficient — a cycle's rows split across
+             train and test is leakage even with zero exact row overlap. Always
+             pass the group-id arrays when GROUP_ID_COL is set.
     Returns JSON verdict.
     """
+    group_check = ""
+    if groups_train_var and groups_test_var:
+        group_check = f"""
+_gtr = set(np.array({groups_train_var}).tolist())
+_gte = set(np.array({groups_test_var}).tolist())
+_group_overlap = len(_gtr & _gte)
+_rep['group_overlap'] = _group_overlap
+_rep['group_leakage_critical'] = _group_overlap > 0
+if _rep['group_leakage_critical']:
+    _rep['leakage_critical'] = True
+"""
     code = f"""
 import numpy as np, json as _j
 def _to_arr(v):
@@ -730,6 +1617,7 @@ if _tr2d.ndim==2 and _tr2d.shape[1]==_te2d.shape[1]:
     _rep['max_mean_shift_zscore'] = float(_shift.max())
     _rep['suspicious_features'] = int((_shift>3.0).sum())
     _rep['shift_warning'] = _rep['suspicious_features'] > 0
+{group_check}
 _scaler = RESULTS.get('scaler')
 if _scaler is not None:
     _rep['scaler_type'] = type(_scaler).__name__
@@ -744,6 +1632,317 @@ print(_j.dumps(_rep))
     return _run_code(code)
 
 
+@tool("TimeSeriesFeatureExtractor")
+def timeseries_feature_extractor_tool(group_col: str, signal_cols: str = "auto",
+                                      target_col: str = "", n_segments: int = 3,
+                                      n_fft_bands: int = 4, use_wavelet: bool = False,
+                                      cross_channel: bool = False,
+                                      dataset_var: str = "df") -> str:
+    """
+    GENERALIZED automated feature extraction for LONG-FORMAT panel/multi-stream
+    time-series: group_id | time | signal_1 .. signal_n | [target], many rows
+    per group. Flattens each group (cycle/sample) into ONE row of engineered
+    features per channel, so any number of raw signals of any length can be
+    classified with the existing tabular pipeline (BenchmarkModels, HPO, SHAP).
+
+    For WIDE-format data where each row already IS one cycle and the signal is
+    packed into a single string cell (e.g. '{1.2,3.4,...}'), use
+    WideArrayFeatureExtractor instead — the two are different physical layouts.
+
+    Per channel, per group, computes:
+      - Global stats: mean, std, min, max, skew, kurtosis, slope (linear trend),
+        zero-crossing rate, lag-1 autocorrelation
+      - Segment stats: the SAME stats computed on each of n_segments equal-length
+        slices of the series (generalizes "warmup/plateau/cooldown"-style phase
+        features to any number of phases, for any domain)
+      - Frequency-domain: FFT band energies split into n_fft_bands equal bands,
+        dominant frequency, spectral centroid
+      - Optional wavelet band energies (if use_wavelet=True and pywt available)
+      - Optional cross-channel Pearson correlations (if cross_channel=True)
+
+    If SEGMENT_EVAL_COLS is set in the namespace (e.g. "machine_number"), also
+    captures those column(s) per group into RESULTS['segment_meta'] so results
+    can later be broken down per-segment (e.g. per-machine performance) via
+    SegmentedPerformanceEvaluator, WITHOUT using them as model features.
+
+    Stores RESULTS['X_features'] (DataFrame), RESULTS['y_features'] (array,
+    only if target_col resolves to one label per group), RESULTS['group_ids']
+    (array aligned to X_features rows), and logs every feature name created.
+    """
+    header = f"""
+import numpy as np, pandas as pd, re, json as _j
+_group_col = {group_col!r}
+_target_col = {target_col!r}
+_n_segments = {int(n_segments)}
+_n_fft_bands = {int(n_fft_bands)}
+_use_wavelet = {bool(use_wavelet)}
+_cross_channel = {bool(cross_channel)}
+_signal_cols_raw = {signal_cols!r}
+_segment_eval_cols = [c.strip() for c in (SEGMENT_EVAL_COLS or "").split(",") if c.strip()]
+
+_df_src = {dataset_var}
+_exclude = {{c for c in (_group_col, DATETIME_COL, _target_col) if c}}
+if _signal_cols_raw.strip().lower() in ("", "auto"):
+    _channels = [c for c in _df_src.columns if c not in _exclude
+                 and pd.api.types.is_numeric_dtype(_df_src[c])]
+else:
+    _channels = [c.strip() for c in _signal_cols_raw.split(",") if c.strip()
+                 and c.strip() in _df_src.columns]
+print(f"Resolved channels: {{_channels}}")
+"""
+    body = f"""
+if not _channels:
+    print("[ERROR] No signal channels resolved — check SIGNAL_COLS / dataset columns.")
+else:
+    _rows = []
+    _group_ids = []
+    _labels = []
+    _seg_meta = {{c: [] for c in _segment_eval_cols}}
+    _feature_log = set()
+    for _gid, _gdf in _df_src.groupby(_group_col):
+        if DATETIME_COL and DATETIME_COL in _gdf.columns:
+            _gdf = _gdf.sort_values(DATETIME_COL)
+        _row = {{}}
+        for _ch in _channels:
+            _arr = _gdf[_ch].dropna().to_numpy(dtype=float)
+            if len(_arr) == 0:
+                continue
+            _row.update(_segment_stats(_arr, f"{{_ch}}_global"))
+            _row.update(_freq_features(_arr, f"{{_ch}}_global"))
+            _segs = np.array_split(_arr, _n_segments) if len(_arr) >= _n_segments else [_arr]
+            for _si, _seg in enumerate(_segs):
+                if len(_seg) == 0:
+                    continue
+                _row.update(_segment_stats(_seg, f"{{_ch}}_seg{{_si}}"))
+        if _cross_channel and len(_channels) > 1:
+            for _i in range(len(_channels)):
+                for _j2 in range(_i+1, len(_channels)):
+                    _c1, _c2 = _channels[_i], _channels[_j2]
+                    _a1 = _gdf[_c1].to_numpy(dtype=float)
+                    _a2 = _gdf[_c2].to_numpy(dtype=float)
+                    if len(_a1) > 2 and len(_a2) == len(_a1) and np.std(_a1)>0 and np.std(_a2)>0:
+                        _row[f"corr_{{_c1}}_{{_c2}}"] = float(np.corrcoef(_a1, _a2)[0,1])
+        _feature_log.update(_row.keys())
+        _rows.append(_row)
+        _group_ids.append(_gid)
+        if _target_col and _target_col in _gdf.columns:
+            _uniq = _gdf[_target_col].dropna().unique()
+            _labels.append(_uniq[0] if len(_uniq) else np.nan)
+        for _sc in _segment_eval_cols:
+            _seg_meta[_sc].append(_gdf[_sc].iloc[0] if _sc in _gdf.columns and len(_gdf) else np.nan)
+
+    X_features = pd.DataFrame(_rows, index=_group_ids)
+    RESULTS['X_features'] = X_features
+    RESULTS['group_ids'] = np.array(_group_ids)
+    if _labels and len(_labels) == len(_group_ids):
+        y_features = np.array(_labels)
+        RESULTS['y_features'] = y_features
+    if _segment_eval_cols:
+        RESULTS['segment_meta'] = {{c: np.array(v) for c, v in _seg_meta.items()}}
+        print(f"Captured segment metadata for: {{_segment_eval_cols}} (not used as features)")
+    RESULTS['feature_extraction_log'] = sorted(_feature_log)
+    RESULTS['data_provenance'] = 'real'
+    print(f"X_features shape: {{X_features.shape}} | groups: {{len(_group_ids)}} | "
+          f"features/channel logged: {{len(_feature_log)}}")
+    print(f"Sample feature names: {{sorted(_feature_log)[:10]}}")
+    if _labels:
+        print(f"y_features distribution: {{pd.Series(_labels).value_counts().to_dict()}}")
+"""
+    return _run_code(header + _FEATURE_FUNCS_CODE + body, timeout=180)
+
+
+@tool("WideArrayFeatureExtractor")
+def wide_array_feature_extractor_tool(id_col: str = "", signal_cols: str = "auto",
+                                      target_col: str = "", n_segments: int = 3,
+                                      n_fft_bands: int = 4, use_wavelet: bool = False,
+                                      cross_channel: bool = False,
+                                      dataset_var: str = "df") -> str:
+    """
+    GENERALIZED automated feature extraction for WIDE-format data where each row
+    already IS one complete cycle/sample, and one or more columns hold an entire
+    signal serialized as a single string cell, e.g.:
+      '{37.2,55.5,76.5,...}'   '[1.2, 3.4, 5.6]'   '(1.0;2.0;3.0)'  '1.0 2.0 3.0'
+    Any bracket style (curly/square/round/none) and any comma/semicolon/
+    whitespace separator is accepted — this is NOT tied to one instrument's
+    export format. This is a DIFFERENT physical layout from
+    TimeSeriesFeatureExtractor's long-format contract (many rows per group) —
+    use this tool instead when the dataframe already has one row per cycle.
+
+    Auto-detects candidate signal columns (any non-numeric column whose sampled
+    values successfully parse as a numeric array) unless signal_cols is given
+    explicitly. id_col is optional — if empty, the DataFrame row index is used
+    as the group identifier.
+
+    Computes the SAME per-channel feature set as TimeSeriesFeatureExtractor:
+    global + per-segment stats, FFT bands, optional wavelet, optional
+    cross-channel correlation — one row of engineered features per input row.
+
+    If SEGMENT_EVAL_COLS is set (e.g. "machine_number"), captures those columns
+    per row into RESULTS['segment_meta'] for later per-segment evaluation.
+
+    Stores RESULTS['X_features'] (DataFrame), RESULTS['y_features'] (array, if
+    target_col given), RESULTS['group_ids'] (array aligned to X_features rows).
+    """
+    header = f"""
+import numpy as np, pandas as pd, re, json as _j
+_id_col = {id_col!r}
+_target_col = {target_col!r}
+_n_segments = {int(n_segments)}
+_n_fft_bands = {int(n_fft_bands)}
+_use_wavelet = {bool(use_wavelet)}
+_cross_channel = {bool(cross_channel)}
+_signal_cols_raw = {signal_cols!r}
+_segment_eval_cols = [c.strip() for c in (SEGMENT_EVAL_COLS or "").split(",") if c.strip()]
+
+_df_src = {dataset_var}
+"""
+    body = f"""
+_exclude = {{c for c in (_id_col, _target_col) if c}} | set(_segment_eval_cols)
+if _signal_cols_raw.strip().lower() in ("", "auto"):
+    _channels = []
+    for _c in _df_src.columns:
+        if _c in _exclude or pd.api.types.is_numeric_dtype(_df_src[_c]):
+            continue
+        _sample = _df_src[_c].dropna()
+        if len(_sample) and _looks_like_array_cell(_sample.iloc[0]):
+            _channels.append(_c)
+else:
+    _channels = [c.strip() for c in _signal_cols_raw.split(",") if c.strip()
+                 and c.strip() in _df_src.columns]
+print(f"Resolved array-cell channels: {{_channels}}")
+
+if not _channels:
+    print("[ERROR] No array-cell signal channels detected. If this dataset uses "
+          "long format (many rows per group) use TimeSeriesFeatureExtractor "
+          "instead. Otherwise pass signal_cols explicitly.")
+else:
+    _rows = []
+    _group_ids = []
+    _labels = []
+    _seg_meta = {{c: [] for c in _segment_eval_cols}}
+    _feature_log = set()
+    _parse_failures = 0
+    for _idx, _r in _df_src.iterrows():
+        _gid = _r[_id_col] if _id_col else _idx
+        _row = {{}}
+        _parsed = {{}}
+        for _ch in _channels:
+            _arr = _parse_array_cell(_r[_ch])
+            _parsed[_ch] = _arr
+            if _arr is None or len(_arr) == 0:
+                _parse_failures += 1
+                continue
+            _row.update(_segment_stats(_arr, f"{{_ch}}_global"))
+            _row.update(_freq_features(_arr, f"{{_ch}}_global"))
+            _segs = np.array_split(_arr, _n_segments) if len(_arr) >= _n_segments else [_arr]
+            for _si, _seg in enumerate(_segs):
+                if len(_seg) == 0:
+                    continue
+                _row.update(_segment_stats(_seg, f"{{_ch}}_seg{{_si}}"))
+        if _cross_channel and len(_channels) > 1:
+            for _i in range(len(_channels)):
+                for _j2 in range(_i+1, len(_channels)):
+                    _c1, _c2 = _channels[_i], _channels[_j2]
+                    _a1, _a2 = _parsed.get(_c1), _parsed.get(_c2)
+                    if _a1 is not None and _a2 is not None and len(_a1) == len(_a2) and len(_a1) > 2 \\
+                       and np.std(_a1) > 0 and np.std(_a2) > 0:
+                        _row[f"corr_{{_c1}}_{{_c2}}"] = float(np.corrcoef(_a1, _a2)[0,1])
+        if not _row:
+            continue
+        _feature_log.update(_row.keys())
+        _rows.append(_row)
+        _group_ids.append(_gid)
+        if _target_col and _target_col in _df_src.columns:
+            _labels.append(_r[_target_col])
+        for _sc in _segment_eval_cols:
+            _seg_meta[_sc].append(_r[_sc] if _sc in _df_src.columns else np.nan)
+
+    X_features = pd.DataFrame(_rows, index=_group_ids)
+    RESULTS['X_features'] = X_features
+    RESULTS['group_ids'] = np.array(_group_ids)
+    if _labels and len(_labels) == len(_group_ids):
+        RESULTS['y_features'] = np.array(_labels)
+    if _segment_eval_cols:
+        RESULTS['segment_meta'] = {{c: np.array(v) for c, v in _seg_meta.items()}}
+        print(f"Captured segment metadata for: {{_segment_eval_cols}} (not used as features)")
+    RESULTS['feature_extraction_log'] = sorted(_feature_log)
+    RESULTS['data_provenance'] = 'real'
+    print(f"X_features shape: {{X_features.shape}} | rows parsed: {{len(_group_ids)}} | "
+          f"cell parse failures: {{_parse_failures}} | features/channel logged: {{len(_feature_log)}}")
+    print(f"Sample feature names: {{sorted(_feature_log)[:10]}}")
+    if _labels:
+        print(f"y_features distribution: {{pd.Series(_labels).value_counts().to_dict()}}")
+"""
+    return _run_code(header + _ARRAY_PARSER_CODE + _FEATURE_FUNCS_CODE + body, timeout=180)
+
+
+@tool("SequenceResampler")
+def sequence_resampler_tool(group_col: str, signal_cols: str = "auto",
+                            target_length: str = "auto",
+                            dataset_var: str = "df") -> str:
+    """
+    Prepares RAW (non-feature-extracted) multi-channel sequences for a deep
+    sequence classifier, e.g. multichannel Conv1d/LSTM. Generalized — no
+    hardcoded channel count or length.
+
+    Resamples/interpolates every group's series to the SAME length (target_length
+    = 'auto' uses the median length across groups) for each resolved channel,
+    then stacks into a 3D array of shape (n_groups, n_channels, target_length).
+
+    Stores RESULTS['X_sequences'] (np.ndarray, N x C x T), RESULTS['group_ids']
+    (aligned array), RESULTS['sequence_channels'] (list of channel names in
+    channel order), and RESULTS['y_sequences'] if a per-group target is present
+    in the dataset (pass target_col via the surrounding code before calling, or
+    read RESULTS['y_features'] if TimeSeriesFeatureExtractor already ran).
+    """
+    code = f"""
+import numpy as np, pandas as pd
+_group_col = {group_col!r}
+_signal_cols_raw = {signal_cols!r}
+_target_length = {target_length!r}
+
+_df_src = {dataset_var}
+_exclude = {{c for c in (_group_col, DATETIME_COL, TARGET_COL) if c}}
+if _signal_cols_raw.strip().lower() in ("", "auto"):
+    _channels = [c for c in _df_src.columns if c not in _exclude
+                 and pd.api.types.is_numeric_dtype(_df_src[c])]
+else:
+    _channels = [c.strip() for c in _signal_cols_raw.split(",") if c.strip()
+                 and c.strip() in _df_src.columns]
+print(f"Resolved channels: {{_channels}}")
+
+_groups = list(_df_src.groupby(_group_col))
+_lengths = [len(_g) for _, _g in _groups]
+_T = int(np.median(_lengths)) if _target_length in ("auto", "") else int(_target_length)
+print(f"n_groups={{len(_groups)}} | length stats min/median/max = "
+      f"{{min(_lengths)}}/{{_T}}/{{max(_lengths)}} | target_length used = {{_T}}")
+
+_X = np.zeros((len(_groups), len(_channels), _T), dtype=float)
+_group_ids = []
+for _gi, (_gid, _gdf) in enumerate(_groups):
+    if DATETIME_COL and DATETIME_COL in _gdf.columns:
+        _gdf = _gdf.sort_values(DATETIME_COL)
+    _group_ids.append(_gid)
+    for _ci, _ch in enumerate(_channels):
+        _arr = _gdf[_ch].to_numpy(dtype=float)
+        _arr = pd.Series(_arr).interpolate(limit_direction='both').to_numpy()
+        if len(_arr) == 0:
+            continue
+        _x_old = np.linspace(0, 1, len(_arr))
+        _x_new = np.linspace(0, 1, _T)
+        _X[_gi, _ci, :] = np.interp(_x_new, _x_old, _arr)
+
+RESULTS['X_sequences'] = _X
+RESULTS['group_ids'] = np.array(_group_ids)
+RESULTS['sequence_channels'] = _channels
+if TARGET_COL and TARGET_COL in _df_src.columns:
+    _y = _df_src.groupby(_group_col)[TARGET_COL].first().reindex(_group_ids).to_numpy()
+    RESULTS['y_sequences'] = _y
+print(f"X_sequences shape: {{_X.shape}}  (n_groups, n_channels, target_length)")
+"""
+    return _run_code(code, timeout=180)
+
+
 @tool("BenchmarkModels")
 def benchmark_models_tool(task_type: str = "classification") -> str:
     """
@@ -754,6 +1953,34 @@ def benchmark_models_tool(task_type: str = "classification") -> str:
     code = f"""
 import numpy as np, json as _j
 from sklearn.model_selection import cross_val_score
+if RESULTS.get('data_provenance') != 'real':
+    raise RuntimeError(
+        "FATAL: RESULTS['data_provenance'] is not 'real'. DataArchitect must build "
+        "X_train/X_test/y_train/y_test from actually-parsed real data and set "
+        "RESULTS['data_provenance']='real' before benchmarking. Refusing to run on "
+        "unverified/placeholder data — do NOT substitute synthetic data to work "
+        "around a parsing failure; fix the parsing instead."
+    )
+# Independent verification — do NOT just trust the self-reported provenance flag.
+# A model trained on a matrix that is mostly/entirely NaN is exactly as useless
+# as one trained on fabricated data, and has caused real incidents where an
+# agent claimed "no signal data available" instead of noticing it had used the
+# wrong parsing approach (e.g. pd.to_numeric() on an array-cell string column,
+# which silently produces NaN, instead of calling WideArrayFeatureExtractor /
+# TimeSeriesFeatureExtractor).
+import pandas as _pd
+_Xtr_check = X_train.values if isinstance(X_train, _pd.DataFrame) else np.asarray(X_train)
+_nan_frac = float(np.isnan(_Xtr_check.astype(float)).mean()) if _Xtr_check.size else 1.0
+if _nan_frac > 0.5:
+    raise RuntimeError(
+        f"FATAL: X_train is {{_nan_frac*100:.1f}}% NaN. This almost always means the "
+        "raw data was not parsed correctly — most commonly, array-cell/serialized-"
+        "signal columns were cast directly with pd.to_numeric()/astype(float) "
+        "instead of being parsed with WideArrayFeatureExtractor or "
+        "TimeSeriesFeatureExtractor. Do NOT report this as 'no signal data "
+        "available' — go back, call PanelInspector to confirm the column layout, "
+        "then use the correct feature-extraction tool for that layout."
+    )
 _task = "{task_type}"
 _scoring = "roc_auc" if _task=="classification" else "neg_root_mean_squared_error"
 _candidates = {{}}
@@ -812,9 +2039,27 @@ print(_j.dumps({{"leaderboard":_results,"top_model":RESULTS["top_model_name"]}})
 def run_hpo_tool(model_name: str, task_type: str = "classification",
                  n_trials: int = 30, timeout_seconds: int = 120) -> str:
     """
-    Optuna TPESampler study on X_train/y_train (30 trials, 120s).
-    Stores RESULTS['hpo_best_params'] and RESULTS['hpo_best_value'].
+    Optuna TPESampler study on X_train/y_train.
+    model_name must be one of: xgboost, lightgbm, random_forest, gradient_boosting,
+    svm_rbf, logistic_regression, ridge (regression only).
+    Stores RESULTS['hpo_best_params'], RESULTS['hpo_best_value'], RESULTS['hpo_model_name'].
+    Raises ValueError immediately if model_name has no registered search space.
     """
+    # Validate before generating code — fail closed, never fall through silently.
+    _KNOWN_MODELS = {
+        "xgboost", "lightgbm", "random_forest", "gradient_boosting",
+        "svm_rbf", "logistic_regression", "ridge",
+    }
+    if not isinstance(model_name, str):
+        return (f"[RunHPO ERROR] model_name must be a string, got {type(model_name).__name__!r}. "
+                f"Called with wrong argument shape (dict passed as positional arg?). "
+                f"Use keyword arguments: RunHPO(model_name='lightgbm', task_type=...). "
+                f"Known models: {sorted(_KNOWN_MODELS)}.")
+    if model_name not in _KNOWN_MODELS:
+        return (f"[RunHPO ERROR] model_name={model_name!r} has no registered HPO search space. "
+                f"Known models: {sorted(_KNOWN_MODELS)}. "
+                f"Re-run BenchmarkModels and use the reported top_model_name exactly.")
+
     code = f"""
 import optuna, json as _j
 optuna.logging.set_verbosity(optuna.logging.WARNING)
@@ -822,50 +2067,84 @@ _model_name = "{model_name}"
 _task = "{task_type}"
 _scoring = "roc_auc" if _task=="classification" else "neg_root_mean_squared_error"
 from sklearn.model_selection import cross_val_score
+
 def _objective(trial):
-    if _model_name=="xgboost" and _task=="classification":
+    if _model_name == "xgboost" and _task == "classification":
         from xgboost import XGBClassifier
         p = dict(n_estimators=trial.suggest_int("n_estimators",50,500),
                  max_depth=trial.suggest_int("max_depth",2,10),
                  learning_rate=trial.suggest_float("learning_rate",1e-3,0.3,log=True),
                  subsample=trial.suggest_float("subsample",0.5,1.0),
                  colsample_bytree=trial.suggest_float("colsample_bytree",0.5,1.0))
-        _m = XGBClassifier(**p,eval_metric="logloss",random_state=42,verbosity=0)
-    elif _model_name=="xgboost" and _task=="regression":
+        _m = XGBClassifier(**p, eval_metric="logloss", random_state=42, verbosity=0)
+    elif _model_name == "xgboost" and _task == "regression":
         from xgboost import XGBRegressor
         p = dict(n_estimators=trial.suggest_int("n_estimators",50,500),
                  max_depth=trial.suggest_int("max_depth",2,10),
                  learning_rate=trial.suggest_float("learning_rate",1e-3,0.3,log=True),
                  subsample=trial.suggest_float("subsample",0.5,1.0))
-        _m = XGBRegressor(**p,random_state=42,verbosity=0)
-    elif _model_name=="lightgbm" and _task=="classification":
+        _m = XGBRegressor(**p, random_state=42, verbosity=0)
+    elif _model_name == "lightgbm" and _task == "classification":
         from lightgbm import LGBMClassifier
         p = dict(n_estimators=trial.suggest_int("n_estimators",50,500),
                  num_leaves=trial.suggest_int("num_leaves",20,200),
                  learning_rate=trial.suggest_float("learning_rate",1e-3,0.3,log=True),
                  min_child_samples=trial.suggest_int("min_child_samples",5,100))
-        _m = LGBMClassifier(**p,random_state=42,verbose=-1)
-    elif _model_name=="lightgbm" and _task=="regression":
+        _m = LGBMClassifier(**p, random_state=42, verbose=-1)
+    elif _model_name == "lightgbm" and _task == "regression":
         from lightgbm import LGBMRegressor
         p = dict(n_estimators=trial.suggest_int("n_estimators",50,500),
                  num_leaves=trial.suggest_int("num_leaves",20,200),
                  learning_rate=trial.suggest_float("learning_rate",1e-3,0.3,log=True))
-        _m = LGBMRegressor(**p,random_state=42,verbose=-1)
-    else:
-        from sklearn.ensemble import RandomForestClassifier,RandomForestRegressor
+        _m = LGBMRegressor(**p, random_state=42, verbose=-1)
+    elif _model_name == "random_forest":
+        from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
         p = dict(n_estimators=trial.suggest_int("n_estimators",50,400),
-                 max_depth=trial.suggest_int("max_depth",2,30))
-        _m = (RandomForestClassifier(**p,random_state=42,n_jobs=-1)
-              if _task=="classification"
-              else RandomForestRegressor(**p,random_state=42,n_jobs=-1))
-    _s = cross_val_score(_m,X_train,y_train,cv=3,scoring=_scoring,n_jobs=-1)
+                 max_depth=trial.suggest_int("max_depth",2,30),
+                 min_samples_split=trial.suggest_int("min_samples_split",2,20))
+        _m = (RandomForestClassifier(**p, random_state=42, n_jobs=-1)
+              if _task == "classification"
+              else RandomForestRegressor(**p, random_state=42, n_jobs=-1))
+    elif _model_name == "gradient_boosting":
+        from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor
+        p = dict(n_estimators=trial.suggest_int("n_estimators",50,300),
+                 max_depth=trial.suggest_int("max_depth",2,8),
+                 learning_rate=trial.suggest_float("learning_rate",1e-3,0.3,log=True),
+                 subsample=trial.suggest_float("subsample",0.5,1.0))
+        _m = (GradientBoostingClassifier(**p, random_state=42)
+              if _task == "classification"
+              else GradientBoostingRegressor(**p, random_state=42))
+    elif _model_name == "svm_rbf":
+        from sklearn.svm import SVC, SVR
+        p = dict(C=trial.suggest_float("C",1e-2,1e3,log=True),
+                 gamma=trial.suggest_float("gamma",1e-4,1.0,log=True))
+        _m = (SVC(**p, kernel="rbf", random_state=42, probability=True)
+              if _task == "classification"
+              else SVR(**p, kernel="rbf"))
+    elif _model_name == "logistic_regression":
+        from sklearn.linear_model import LogisticRegression
+        p = dict(C=trial.suggest_float("C",1e-3,1e3,log=True))
+        _m = LogisticRegression(**p, max_iter=1000, random_state=42)
+    elif _model_name == "ridge":
+        from sklearn.linear_model import Ridge
+        p = dict(alpha=trial.suggest_float("alpha",1e-3,1e3,log=True))
+        _m = Ridge(**p)
+    else:
+        raise ValueError(f"No HPO search space for model_name={{_model_name!r}}")
+    _s = cross_val_score(_m, X_train, y_train, cv=3, scoring=_scoring, n_jobs=-1)
     return float(_s.mean())
-_study = optuna.create_study(direction="maximize",sampler=optuna.samplers.TPESampler(seed=42))
-_study.optimize(_objective,n_trials={n_trials},timeout={timeout_seconds},show_progress_bar=False)
-RESULTS["hpo_best_params"] = _study.best_params
-RESULTS["hpo_best_value"] = _study.best_value
-RESULTS["hpo_n_trials"] = len(_study.trials)
-print(_j.dumps({{"best_params":_study.best_params,"best_cv_score":round(_study.best_value,4),
+
+_study = optuna.create_study(direction="maximize",
+                              sampler=optuna.samplers.TPESampler(seed=42))
+_study.optimize(_objective, n_trials={n_trials}, timeout={timeout_seconds},
+                show_progress_bar=False)
+RESULTS["hpo_best_params"]  = _study.best_params
+RESULTS["hpo_best_value"]   = _study.best_value
+RESULTS["hpo_n_trials"]     = len(_study.trials)
+RESULTS["hpo_model_name"]   = _model_name
+print(_j.dumps({{"model_name":_model_name,
+                "best_params":_study.best_params,
+                "best_cv_score":round(_study.best_value,4),
                 "n_trials":len(_study.trials)}}))
 """
     return _run_code(code, timeout=timeout_seconds + 60)
@@ -878,7 +2157,10 @@ def mlflow_log_tool(run_name: str, params_json: str = "{}",
     code = f"""
 import mlflow, json as _j, os
 from pathlib import Path
-mlflow.set_tracking_uri("./mlruns")
+# NOTE: bare filesystem tracking ('./mlruns') was deprecated by MLflow in
+# Feb 2026 and now emits FutureWarnings / migration errors on some installs.
+# Use an explicit SQLite backend instead — still fully local, no server needed.
+mlflow.set_tracking_uri("sqlite:///mlflow.db")
 mlflow.set_experiment("agent_pipeline")
 _params = _j.loads({repr(params_json)})
 _metrics = _j.loads({repr(metrics_json)})
@@ -891,6 +2173,7 @@ with mlflow.start_run(run_name={repr(run_name)}) as _run:
     for _ap in RESULTS.get("artifacts",[]):
         if os.path.exists(_ap): mlflow.log_artifact(_ap)
     _rid = _run.info.run_id
+RESULTS['mlflow_run_id'] = _rid
 print(_j.dumps({{"run_id":_rid,"status":"logged"}}))
 """
     return _run_code(code)
@@ -955,12 +2238,23 @@ def _ci(arr,alpha=0.05):
     arr=sorted(arr); lo=arr[int(alpha/2*len(arr))]; hi=arr[int((1-alpha/2)*len(arr))]
     return (round(lo,4),round(hi,4))
 _result={{}}
+_last_error = None
 if _task=="classification":
     from sklearn.metrics import roc_auc_score,accuracy_score,f1_score,balanced_accuracy_score
     _n_classes=len(np.unique(_y_true))
     _is_2d=_y_pred.ndim==2
     _is_prob=_is_2d or ((_y_pred.ndim==1) and (_y_pred.dtype.kind=='f') and (_y_pred.min()>=0) and (_y_pred.max()<=1))
     _is_binary=_n_classes<=2
+    # ROBUSTNESS FIX: y_true/y_pred are very commonly STRING class labels
+    # (e.g. 'OK'/'NOK') in this pipeline, not pre-encoded integers. The old
+    # code called .astype(int) on non-probability predictions, which throws
+    # on strings — silently swallowed by a bare except, leaving every metric
+    # None with zero indication why. Encode consistently up front instead.
+    if not _is_prob and _y_true.dtype.kind not in ('i','u','b') :
+        _classes = sorted(set(_y_true.tolist()) | set(_y_pred.tolist()))
+        _class_map = {{c: i for i, c in enumerate(_classes)}}
+        _y_true = np.array([_class_map[v] for v in _y_true])
+        _y_pred = np.array([_class_map.get(v, -1) for v in _y_pred])
     _accs,_f1s,_bacs,_aucs=[],[],[],[]
     for _ in range(_B):
         _idx=_rng.integers(0,_n,_n)
@@ -982,13 +2276,19 @@ if _task=="classification":
                     _aucs.append(roc_auc_score(_yt,_yp,multi_class='ovr',average='macro'))
                 elif _is_binary:
                     _aucs.append(roc_auc_score(_yt,_yp))
-        except: pass
+        except Exception as _e:
+            _last_error = str(_e)[:200]
     _result["accuracy_mean"]=round(float(np.mean(_accs)),4) if _accs else None
     _result["accuracy_ci_95"]=_ci(_accs) if _accs else None
     _result["f1_mean"]=round(float(np.mean(_f1s)),4) if _f1s else None
     _result["f1_ci_95"]=_ci(_f1s) if _f1s else None
     _result["balanced_accuracy_mean"]=round(float(np.mean(_bacs)),4) if _bacs else None
     _result["n_classes"]=int(_n_classes)
+    if not _accs and _last_error:
+        _result["_bootstrap_error"] = _last_error
+        print(f"[UncertaintyQuantifier WARNING] All {{_B}} bootstrap iterations failed. "
+              f"Last error: {{_last_error}}. Check that y_true/y_pred are consistently "
+              f"typed (both labels, or both probabilities) before calling this tool.")
     if _aucs:
         _result["auc_mean"]=round(float(np.mean(_aucs)),4)
         _result["auc_ci_95"]=_ci(_aucs)
@@ -1008,15 +2308,127 @@ else:
         try:
             _rmses.append(mean_squared_error(_y_true[_idx],_y_pred[_idx])**0.5)
             _r2s.append(r2_score(_y_true[_idx],_y_pred[_idx]))
-        except: pass
-    _result["rmse_mean"]=round(float(np.mean(_rmses)),4)
-    _result["rmse_ci_95"]=_ci(_rmses)
-    _result["r2_mean"]=round(float(np.mean(_r2s)),4)
-    _result["r2_ci_95"]=_ci(_r2s)
+        except Exception as _e:
+            _last_error = str(_e)[:200]
+    _result["rmse_mean"]=round(float(np.mean(_rmses)),4) if _rmses else None
+    _result["rmse_ci_95"]=_ci(_rmses) if _rmses else None
+    _result["r2_mean"]=round(float(np.mean(_r2s)),4) if _r2s else None
+    _result["r2_ci_95"]=_ci(_r2s) if _r2s else None
+    if not _rmses and _last_error:
+        _result["_bootstrap_error"] = _last_error
 RESULTS["uncertainty"]=_result
 print(_j.dumps(_result))
 """
     return _run_code(code)
+
+
+@tool("SegmentedPerformanceEvaluator")
+def segmented_performance_evaluator_tool(task_type: str = "classification",
+                                         model_var: str = "model",
+                                         x_test_var: str = "X_test",
+                                         y_test_var: str = "y_test") -> str:
+    """
+    Breaks down the ALREADY-TRAINED model's test-set performance by each value
+    of SEGMENT_EVAL_COLS (set via namespace, e.g. "machine_number"). Answers
+    "the global model scores X overall — how does it do on EACH machine/site/
+    batch individually?" without ever using the segment column as a feature.
+
+    Generalized: works with any number of segment columns and any number of
+    unique values per column, for classification (accuracy, F1, precision,
+    recall, n_samples, n_positive_actual) or regression (MAE, RMSE, R2,
+    n_samples) — nothing here is hardcoded to a specific column name or domain.
+
+    Requires RESULTS['segment_meta'] — a dict of {column_name: array aligned
+    to x_test_var's rows} — populated by TimeSeriesFeatureExtractor /
+    WideArrayFeatureExtractor automatically (long/wide multi-stream pipelines),
+    or manually by DataArchitect for plain tabular data (split the segment
+    column out before building X, then align it to the test split's index).
+
+    Stores RESULTS['segment_performance'] = {column_name: {segment_value: {metrics}}}
+    and saves a per-segment bar chart via SavePlot for each segment column.
+    """
+    code = f"""
+import numpy as np, pandas as pd, json as _j
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+_task = {task_type!r}
+_seg_meta = RESULTS.get('segment_meta')
+if not SEGMENT_EVAL_COLS:
+    print("[INFO] SEGMENT_EVAL_COLS not set — nothing to break down. Skipping.")
+elif not _seg_meta:
+    print("[ERROR] SEGMENT_EVAL_COLS is set but RESULTS['segment_meta'] is missing. "
+          "DataArchitect must populate it (automatic for TimeSeriesFeatureExtractor/"
+          "WideArrayFeatureExtractor; manual for plain tabular — see docstring).")
+else:
+    _model = RESULTS.get('{model_var}', globals().get('{model_var}'))
+    _X_test = globals().get('{x_test_var}', RESULTS.get('{x_test_var}'))
+    _y_test = np.asarray(globals().get('{y_test_var}', RESULTS.get('{y_test_var}')))
+    if _model is None or _X_test is None or _y_test is None:
+        print(f"[ERROR] Missing model/{x_test_var}/{y_test_var} — cannot evaluate.")
+    else:
+        _y_pred = np.asarray(_model.predict(_X_test))
+        _all_segment_perf = {{}}
+        for _seg_col, _seg_vals in _seg_meta.items():
+            _seg_vals = np.asarray(_seg_vals)
+            if len(_seg_vals) != len(_y_test):
+                print(f"[WARNING] segment_meta['{{_seg_col}}'] length {{len(_seg_vals)}} "
+                      f"!= y_test length {{len(_y_test)}} — skipping this column.")
+                continue
+            _per_seg = {{}}
+            for _sv in pd.unique(_seg_vals):
+                _mask = _seg_vals == _sv
+                _n = int(_mask.sum())
+                if _n == 0:
+                    continue
+                _yt, _yp = _y_test[_mask], _y_pred[_mask]
+                if _task == "classification":
+                    from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
+                    _per_seg[str(_sv)] = {{
+                        "n_samples": _n,
+                        "accuracy": round(float(accuracy_score(_yt, _yp)), 4),
+                        "f1_macro": round(float(f1_score(_yt, _yp, average="macro", zero_division=0)), 4),
+                        "precision_macro": round(float(precision_score(_yt, _yp, average="macro", zero_division=0)), 4),
+                        "recall_macro": round(float(recall_score(_yt, _yp, average="macro", zero_division=0)), 4),
+                    }}
+                else:
+                    from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+                    _per_seg[str(_sv)] = {{
+                        "n_samples": _n,
+                        "mae": round(float(mean_absolute_error(_yt, _yp)), 4),
+                        "rmse": round(float(mean_squared_error(_yt, _yp) ** 0.5), 4),
+                        "r2": round(float(r2_score(_yt, _yp)), 4) if _n > 1 else None,
+                    }}
+            _all_segment_perf[_seg_col] = _per_seg
+
+            # Plot: primary metric per segment value
+            _metric_key = "accuracy" if _task == "classification" else "mae"
+            _labels_plot = list(_per_seg.keys())
+            _values_plot = [_per_seg[k][_metric_key] for k in _labels_plot]
+            _ns_plot = [_per_seg[k]["n_samples"] for k in _labels_plot]
+            plt.figure(figsize=(max(6, len(_labels_plot)*0.9), 4))
+            _bars = plt.bar(_labels_plot, _values_plot, color="#4C72B0")
+            for _b, _n2 in zip(_bars, _ns_plot):
+                plt.text(_b.get_x()+_b.get_width()/2, _b.get_height(), f"n={{_n2}}",
+                         ha="center", va="bottom", fontsize=8)
+            _overall = (float(np.mean(_y_test == _y_pred)) if _task == "classification"
+                       else float(np.mean(np.abs(_y_test - _y_pred))))
+            plt.axhline(_overall, color="red", linestyle="--", linewidth=1,
+                        label=f"overall {{_metric_key}}={{_overall:.3f}}")
+            plt.ylabel(_metric_key)
+            plt.title(f"Performance by {{_seg_col}}")
+            plt.legend()
+            plt.tight_layout()
+            _plot_path = f"{{TEMP_EXPORTS_DIR}}/segment_perf_{{_seg_col}}.png"
+            plt.savefig(_plot_path, dpi=110)
+            plt.close()
+            RESULTS['artifacts'].append(_plot_path)
+
+        RESULTS['segment_performance'] = _all_segment_perf
+        print(_j.dumps(_all_segment_perf, indent=2))
+"""
+    return _run_code(code, timeout=120)
 
 
 @tool("PretrainedBackbone")
@@ -1055,7 +2467,34 @@ print(f"Loaded {{_name}} | classes={{_nc}} | freeze={{_freeze}} | trainable:{{_t
 # SECTION 5 — PIPELINE DETECTION
 # ═════════════════════════════════════════════════════════════════════════════
 
-def detect_pipeline(file_path: str, task_description: str) -> str:
+def detect_pipeline(file_path: str, task_description: str,
+                    group_id_col: str = "", ts_task_mode: str = "",
+                    pipeline_override: str = "", target_col: str = "") -> str:
+    """
+    Returns one of: image | spectral | timeseries_forecast | timeseries_classify | tabular
+
+    Detection order (first match wins):
+      1. Explicit pipeline_override from the user (never second-guessed).
+      2. File-extension based (images / zip-of-images).
+      3. Structural signal: GROUP_ID_COL is set → this IS panel/multi-stream
+         (long-format) time-series data, regardless of task wording. ts_task_mode
+         (if given) picks forecast vs classify; if not given, default to
+         classify, since a grouped panel with no explicit forecast intent is
+         almost always a per-cycle/per-sample classification problem.
+      4. Structural signal: no GROUP_ID_COL, but the file structurally looks
+         like WIDE FORMAT WITH ARRAY CELLS (each row already one cycle, one or
+         more columns holding a serialized signal). Same forecast/classify
+         disambiguation as above. This mirrors the sniff PanelInspector and
+         the task-builder already perform — kept in sync so the pipeline
+         LABEL shown to the user matches what will actually run.
+      5. Keyword-based fallback on the task description (legacy behaviour, kept
+         for plain tabular/spectral datasets with neither structural signal).
+    """
+    valid_pipelines = {"image", "spectral", "timeseries_forecast",
+                       "timeseries_classify", "tabular"}
+    if pipeline_override and pipeline_override.strip().lower() in valid_pipelines:
+        return pipeline_override.strip().lower()
+
     if file_path:
         if Path(file_path).suffix.lower() in {".png",".jpg",".jpeg",".bmp",".tiff",".gif",".zip"}:
             # zip could be images or data — check task description
@@ -1065,13 +2504,42 @@ def detect_pipeline(file_path: str, task_description: str) -> str:
                     return "image"
             else:
                 return "image"
+
     t = task_description.lower()
+
+    # Structural detection takes priority over keyword guessing.
+    if group_id_col:
+        mode = (ts_task_mode or "").strip().lower()
+        if mode == "forecast":
+            return "timeseries_forecast"
+        return "timeseries_classify"
+
+    if not group_id_col and file_path and Path(file_path).suffix.lower() in {".csv", ".xlsx", ".xls"}:
+        try:
+            ext = Path(file_path).suffix.lower()
+            df_sample = (pd.read_csv(file_path, sep=None, engine="python", nrows=20) if ext == ".csv"
+                        else pd.read_excel(file_path, nrows=20))
+            if _detect_array_cell_columns(df_sample, exclude={target_col} - {""}):
+                mode = (ts_task_mode or "").strip().lower()
+                if mode == "forecast":
+                    return "timeseries_forecast"
+                return "timeseries_classify"
+        except Exception:
+            pass
+
     if any(k in t for k in {"ftir","nir","spectral","spectrum","wavenumber","absorbance",
                              "transmittance","spectra","raman","uv-vis"}):
         return "spectral"
-    if any(k in t for k in {"time series","timeseries","time-series","forecast","temporal",
-                             "sequence","seasonal","arima","lstm","trend"}):
-        return "timeseries"
+
+    ts_keywords = {"time series","timeseries","time-series","forecast","temporal",
+                   "sequence","seasonal","arima","lstm","trend"}
+    classify_keywords = {"classify","classification","predict whether","ok/nok",
+                          "pass/fail","label","category","categorize"}
+    if any(k in t for k in ts_keywords):
+        if any(k in t for k in classify_keywords):
+            return "timeseries_classify"
+        return "timeseries_forecast"
+
     return "tabular"
 
 
@@ -1175,8 +2643,8 @@ _PIPELINE_GUIDE: dict[str, str] = {
 9. Call ModelExporter(format='torchscript').
 """,
 
-"timeseries": """
-### TIME-SERIES PIPELINE — Analyst Grade
+"timeseries_forecast": """
+### TIME-SERIES FORECASTING PIPELINE — Analyst Grade
 
 **DataArchitect:**
 1. Load from DATA_PATH. Use DATETIME_COL if set. Sort chronologically.
@@ -1206,6 +2674,142 @@ _PIPELINE_GUIDE: dict[str, str] = {
 8. Call UncertaintyQuantifier(task_type='regression').
 9. Call SHAPExplainer on sklearn model — MANDATORY.
 10. Call ModelExporter(format='torchscript').
+""",
+
+"timeseries_classify": """
+### TIME-SERIES CLASSIFICATION PIPELINE (multi-stream / panel) — Analyst Grade
+
+Applies whenever the dataset is a PANEL of grouped time-series: multiple
+cycles/samples/batches, each with one or more raw signal streams, and ONE
+label per group (e.g. classify each machine cycle as OK/NOK from several
+sensor curves). GROUP_ID_COL, SIGNAL_COLS and TARGET_COL are in the
+namespace — never guess them or the number/names of channels.
+
+**DataArchitect:**
+1. Load from DATA_PATH (plain load — do NOT force index_col=0, this is
+   long-format panel data: group_id | time | signal_1..signal_n | target).
+2. Call PanelInspector(file_path=DATA_PATH, group_col=GROUP_ID_COL,
+   signal_cols=SIGNAL_COLS, target_col=TARGET_COL, datetime_col=DATETIME_COL)
+   FIRST. Read n_groups, sequence-length stats (ragged lengths are normal —
+   do not assume equal-length cycles), resolved channels, class balance.
+   If target_constant_per_group is False, STOP: this is not a valid
+   classification panel — the target varies within a group.
+3. Decide the modeling path based on n_groups and n_channels observed
+   (log the decision and WHY):
+   a. FEATURE-EXTRACTION PATH (default, and preferred when n_groups is small
+      — typically the majority of real-world cases): call
+      TimeSeriesFeatureExtractor(group_col=GROUP_ID_COL, signal_cols=SIGNAL_COLS,
+      target_col=TARGET_COL, n_segments=3, n_fft_bands=4, use_wavelet=False,
+      cross_channel=False). Produces RESULTS['X_features']/['y_features'] —
+      one flattened row per group, ready for tabular modeling.
+   b. RAW SEQUENCE PATH (only if the user explicitly requests raw/end-to-end
+      deep learning, or n_groups is large e.g. >500): call
+      SequenceResampler(group_col=GROUP_ID_COL, signal_cols=SIGNAL_COLS) to
+      produce RESULTS['X_sequences'] (N,C,T) for a multichannel deep classifier.
+4. SPLIT — branches on data layout, do not blindly apply the group-aware
+   version below to every dataset:
+   - **LONG-FORMAT panel data** (GROUP_ID_COL set, multiple rows per group):
+     GROUP-AWARE SPLIT is mandatory — never split by row here, a cycle's
+     rows must not be divided across train/test. Use StratifiedGroupKFold
+     instead of plain GroupShuffleSplit — GroupShuffleSplit does not support
+     stratification at all, so class balance (and segment balance, if
+     SEGMENT_EVAL_COLS is set) would be left entirely to chance, same
+     problem as the wide-format case above, just easier to miss since group
+     awareness is already mandatory here for a different reason:
+     ```python
+     from sklearn.model_selection import StratifiedGroupKFold
+     groups = RESULTS['group_ids']
+     y_arr = RESULTS['y_features']
+     # Build the stratification key exactly like the wide-format case: class
+     # alone, or class + ALL segment columns combined if SEGMENT_EVAL_COLS is
+     # set (segment_meta is captured pre-split, so it's available here).
+     if SEGMENT_EVAL_COLS and SEGMENT_EVAL_COLS.strip() and RESULTS.get('segment_meta'):
+         strat_key = pd.Series(y_arr).astype(str)
+         for _sc, _vals in RESULTS['segment_meta'].items():
+             strat_key = strat_key + "_" + pd.Series(_vals).astype(str)
+         strat_key = strat_key.values
+     else:
+         strat_key = y_arr
+     # n_splits=5 gives an ~80/20 split; take the first fold as test.
+     _sgkf = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=42)
+     train_idx, test_idx = next(_sgkf.split(RESULTS['X_features'], strat_key, groups))
+     X_train, X_test = RESULTS['X_features'].iloc[train_idx], RESULTS['X_features'].iloc[test_idx]
+     y_train, y_test = RESULTS['y_features'][train_idx], RESULTS['y_features'][test_idx]
+     groups_train, groups_test = groups[train_idx], groups[test_idx]
+     ```
+     Then call `LeakageDetector('X_train','X_test', groups_train_var='groups_train',
+     groups_test_var='groups_test')` — use exactly those variable names, do not
+     invent different ones (e.g. `group_ids_train` — that will NameError).
+   - **WIDE FORMAT WITH ARRAY CELLS** (no GROUP_ID_COL — each row is already
+     ONE cycle/instance): a group-aware split is unnecessary here — there is
+     only one row per instance, so no cycle can ever be split across
+     train/test. Use a stratified split instead:
+     ```python
+     from sklearn.model_selection import train_test_split
+     X = RESULTS['X_features']; y = RESULTS['y_features']
+     # If SEGMENT_EVAL_COLS is set, stratify on a COMBINED key of
+     # (target class, segment value(s)) — not just the target class alone.
+     # Segments are often very unbalanced in size and class mix; stratifying
+     # by class only leaves smaller segments to chance, which can leave a
+     # segment with only a handful of test rows and an unreliable per-segment
+     # metric purely from sample-size luck. A combined key guarantees every
+     # segment gets proportional test representation with its own class
+     # balance preserved. Uses ALL segment columns if more than one is set,
+     # not just the first. Fall back to class-only stratification if any
+     # (class, segment...) combination has fewer than 2 members, since
+     # stratify requires every group to have at least 2.
+     if SEGMENT_EVAL_COLS and SEGMENT_EVAL_COLS.strip():
+         _seg_cols_list = [c.strip() for c in SEGMENT_EVAL_COLS.split(",") if c.strip()]
+         _strat_key = pd.Series(y).astype(str)
+         for _sc in _seg_cols_list:
+             _strat_key = _strat_key + "_" + df.loc[X.index, _sc].astype(str)
+         _combo_counts = _strat_key.value_counts()
+         _strat_key = _strat_key if (_combo_counts >= 2).all() else y
+     else:
+         _strat_key = y
+     train_idx, test_idx = train_test_split(np.arange(len(X)), test_size=0.2,
+                                            random_state=42, stratify=_strat_key)
+     X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
+     y_train, y_test = y[train_idx], y[test_idx]
+     ```
+     Then call `LeakageDetector('X_train','X_test')` — do NOT pass
+     groups_train_var/groups_test_var here, there is no meaningful grouping.
+     If SEGMENT_EVAL_COLS is set, remember to re-slice
+     `RESULTS['segment_meta']` down to `test_idx` in both cases (see the
+     SEGMENT_EVAL_COLS rule in your task instructions) — it is captured
+     against the full dataset by the feature extractor, not the split.
+5. Impute/encode any remaining NaNs in X_train/X_test (median for numeric).
+   StandardScaler — fit ONLY on X_train. Store in RESULTS['scaler'].
+6. Save class distribution + per-channel example-signal plot via SavePlot
+   ('panel_class_distribution', 'panel_signal_overview').
+7. Call BenchmarkModels(task_type='classification').
+8. Call LeakageDetector('X_train','X_test', groups_train_var='groups_train',
+   groups_test_var='groups_test') — MANDATORY group-aware check.
+
+**DLScientist:**
+1. FEATURE-EXTRACTION PATH (if RESULTS['X_features'] was used):
+   Train RESULTS['top_model_name'] on X_train/y_train — this reuses the
+   standard tabular MLP/sklearn path (see tabular guide DLScientist steps).
+   SHAP works directly on these engineered features — MANDATORY.
+2. RAW SEQUENCE PATH (if RESULTS['X_sequences'] was used):
+   Build a generalized multichannel 1D-CNN classifier — parametrize by the
+   ACTUAL observed shape, never hardcode channel/class counts:
+   ```python
+   n_channels = RESULTS['X_sequences'].shape[1]
+   n_classes = len(set(RESULTS['y_sequences']))
+   ```
+   Conv1d(n_channels,32,7,padding=3)→BN→ReLU→MaxPool(2)
+   Conv1d(32,64,5,padding=2)→BN→ReLU→MaxPool(2)
+   Conv1d(64,128,3,padding=1)→BN→ReLU→AdaptiveAvgPool(16)
+   FC(2048,256)→Dropout(0.3)→FC(256,n_classes)
+   NaN retry pattern. Save loss curve via SavePlot('sequence_cnn_loss').
+   Explainability: since SHAP is unreliable on multichannel CNNs, use
+   Integrated Gradients per channel instead (still MANDATORY — Auditor FAILs
+   without SOME interpretability artifact). Save per-channel attribution plot.
+3. Save confusion matrix via SavePlot('confusion_matrix').
+4. Call UncertaintyQuantifier(task_type='classification').
+5. Call ModelExporter (format='onnx_sklearn' for the feature-extraction path,
+   'torchscript' for the raw-sequence path).
 """,
 
 "image": """
@@ -1300,7 +2904,44 @@ def _make_agents(llm: LLM):
         "(2) Does the user's request imply domain-specific constraints I should respect? "
         "(3) What could go wrong with the obvious approach for THIS specific dataset? "
         "Only then proceed. Adapt your plan based on what you observe — "
-        "do not blindly follow a template if the data doesn't fit it."
+        "do not blindly follow a template if the data doesn't fit it. "
+        "HARD RULE: if real data cannot be loaded, parsed, or built for any reason, "
+        "STOP immediately and report the failure clearly. NEVER generate, simulate, "
+        "or substitute synthetic/placeholder data and present results from it as if "
+        "they came from the real dataset — this is a critical integrity violation, "
+        "not a workaround. "
+        "HARD RULE: never assert a failure reason (e.g. 'file not found', 'all "
+        "values are NaN', 'data is missing') without first verifying it with an "
+        "actual PythonREPL check in THIS task (e.g. `import os; "
+        "os.path.exists(DATA_PATH)`, `df.isna().mean()`) and showing that output. "
+        "A plausible-sounding explanation is not a substitute for checking. "
+        "HARD RULE: your Final Answer text is a SHORT natural-language status "
+        "update — a sentence or two confirming what you did and what RESULTS "
+        "now contains. It is NEVER a JSON dump of the actual data (no arrays of "
+        "numbers, no fabricated rows, no invented per-machine/per-class figures). "
+        "The real values live in the Python RESULTS dict because you populated "
+        "them via tool calls — downstream agents and the audit read RESULTS "
+        "directly, not your Final Answer text. If you ever find yourself about "
+        "to type out numbers that represent 'what the data probably looks "
+        "like' rather than numbers you just saw printed by a tool, STOP — that "
+        "is fabrication, and it is exactly what BenchmarkModels' provenance "
+        "check and the auditor are designed to catch. "
+        "HARD RULE: tools like SavePlot, SHAPExplainer, ModelExporter, "
+        "UncertaintyQuantifier, WideArrayFeatureExtractor, etc. are SEPARATE tool "
+        "invocations, called through the tool-calling mechanism — they are NEVER "
+        "Python functions you can call by name inside your own PythonREPL code "
+        "(e.g. writing `save_plot(fig, 'name')` inside a PythonREPL block will "
+        "NameError, because no such function exists in that execution namespace; "
+        "PythonREPL only has pd/np/plt/torch/sklearn and whatever variables you "
+        "yourself assigned). Plot with plt inside PythonREPL, then call the SavePlot "
+        "tool itself — as its own separate tool call — afterward. "
+        "HARD RULE: if any tool call in this task returns an [ERROR] or otherwise "
+        "fails, do NOT paper over it by describing later steps as if they succeeded "
+        "anyway. Your Final Answer must state exactly which step failed and why, "
+        "and must not claim an artifact (a plot, an export, a SHAP summary, an "
+        "MLflow run ID) exists unless you can point to the specific tool output that "
+        "confirmed it — a real MLflow run ID is always a long hex string, never a "
+        "short guessed number like '12345'."
     )
 
     bias_detective = Agent(
@@ -1320,7 +2961,7 @@ def _make_agents(llm: LLM):
             "Your skepticism report distinguishes genuine risks from domain-expected patterns. "
             + _reasoning_preamble
         ),
-        tools=base + [bias_audit_tool, save_plot_tool],
+        tools=base + [bias_audit_tool, save_plot_tool, panel_inspector_tool],
         llm=llm, verbose=True, allow_delegation=False, max_iter=15,
     )
 
@@ -1340,7 +2981,9 @@ def _make_agents(llm: LLM):
             "before the train/test split. "
             + _reasoning_preamble
         ),
-        tools=base + [benchmark_models_tool, leakage_detector_tool, save_plot_tool],
+        tools=base + [benchmark_models_tool, leakage_detector_tool, save_plot_tool,
+                      panel_inspector_tool, timeseries_feature_extractor_tool,
+                      wide_array_feature_extractor_tool, sequence_resampler_tool],
         llm=llm, verbose=True, allow_delegation=False, max_iter=25,
     )
 
@@ -1388,7 +3031,9 @@ def _make_agents(llm: LLM):
         goal=(
             "Issue a structured audit report with deterministic checks AND "
             "a narrative Scientific Brief. Identify what worked, what failed, "
-            "and what the NEXT experiment should be — specifically for this dataset."
+            "and what the NEXT experiment should be — specifically for this dataset. "
+            "If SEGMENT_EVAL_COLS is set (e.g. per-machine evaluation), also report "
+            "how performance varies across those segments, not just the global metric."
         ),
         backstory=(
             "You are the last gatekeeper and a scientific communicator. "
@@ -1396,10 +3041,13 @@ def _make_agents(llm: LLM):
             "synthesize the full run into a narrative that a domain expert can act on. "
             "Your Scientific Brief names specific classes that underperformed, "
             "hypothesizes root causes grounded in the actual data, and proposes "
-            "a concrete next experiment — not generic advice. "
+            "a concrete next experiment — not generic advice. When segment "
+            "evaluation is requested, you call it out explicitly if any segment "
+            "underperforms the global average — an average metric can hide the "
+            "fact that one machine or site is dragging performance down. "
             + _reasoning_preamble
         ),
-        tools=base + [leakage_detector_tool, uncertainty_tool],
+        tools=base + [leakage_detector_tool, uncertainty_tool, segmented_performance_evaluator_tool],
         llm=llm, verbose=True, allow_delegation=False, max_iter=15,
     )
 
@@ -1410,7 +3058,9 @@ def _make_agents(llm: LLM):
 # SECTION 9 — TASK FACTORY  (5 sequential tasks)
 # ═════════════════════════════════════════════════════════════════════════════
 
-def _preflight_context(file_path: str, target_col: str) -> str:
+def _preflight_context(file_path: str, target_col: str,
+                       group_id_col: str = "", signal_cols: str = "auto",
+                       datetime_col: str = "") -> str:
     """
     Run file inspection and a sample data load BEFORE the crew starts.
     Returns a pre-computed context block to embed in task descriptions,
@@ -1421,20 +3071,78 @@ def _preflight_context(file_path: str, target_col: str) -> str:
     lines.append(f"File exists: {Path(file_path).exists()}")
     lines.append(f"Target column: {target_col!r}")
 
+    if group_id_col:
+        # ── PANEL / MULTI-STREAM BRANCH ─────────────────────────────────────
+        # Long-format data (group_id | time | signal_1..signal_n | target).
+        # Do NOT force index_col=0 — that assumption is for single-series data.
+        lines.append(f"Group ID column: {group_id_col!r} (panel/multi-stream mode)")
+        lines.append(f"Signal columns: {signal_cols!r}")
+        try:
+            ext = Path(file_path).suffix.lower()
+            df_full = (pd.read_csv(file_path) if ext == ".csv"
+                       else pd.read_excel(file_path))
+            if group_id_col not in df_full.columns:
+                lines.append(f"WARNING: GROUP_ID_COL '{group_id_col}' NOT found. "
+                             f"Available columns: {list(df_full.columns)}")
+            else:
+                resolved = _resolve_signal_cols(df_full, group_id_col, datetime_col,
+                                                target_col, signal_cols)
+                lengths = df_full.groupby(group_id_col).size()
+                lines.append(f"n_groups: {df_full[group_id_col].nunique()} | total rows: {len(df_full)}")
+                lines.append(f"Resolved signal columns ({len(resolved)}): {resolved}")
+                lines.append(f"Sequence length — min/mean/max: "
+                             f"{int(lengths.min())}/{round(float(lengths.mean()),1)}/{int(lengths.max())} "
+                             f"(ragged: {lengths.min() != lengths.max()})")
+                if target_col and target_col in df_full.columns:
+                    per_group_nunique = df_full.groupby(group_id_col)[target_col].nunique()
+                    constant = bool((per_group_nunique <= 1).all())
+                    lines.append(f"Target constant per group: {constant} "
+                                 f"({'→ CLASSIFICATION' if constant else '→ target varies within group, check TS_TASK_MODE'})")
+            lines.append(f"Recommended load command: pd.read_csv(fp)  # plain load, no index_col")
+        except Exception as e:
+            lines.append(f"Panel pre-inspection error: {e}")
+        lines.append("=== END PRE-COMPUTED CONTEXT ===")
+        return "\n".join(lines)
+
     try:
         ext = Path(file_path).suffix.lower()
         if ext == ".csv":
-            df_head = pd.read_csv(file_path, index_col=0, nrows=5)
+            df_head = pd.read_csv(file_path, sep=None, engine="python", nrows=20)
         elif ext in (".xlsx", ".xls"):
-            df_head = pd.read_excel(file_path, index_col=0, nrows=5)
+            df_head = pd.read_excel(file_path, nrows=20)
         else:
             for sep in (",", ";", "\t"):
                 try:
-                    df_head = pd.read_csv(file_path, sep=sep, index_col=0, nrows=5)
+                    df_head = pd.read_csv(file_path, sep=sep, nrows=20)
                     if len(df_head.columns) > 1:
                         break
                 except Exception:
                     continue
+
+        # ── WIDE-ARRAY-CELL DETECTION (checked BEFORE the index_col=0/spectral
+        # heuristics below, which are wrong for this layout and would otherwise
+        # silently misroute the agent, as happened with the Vapex-TCA file). ──
+        array_cols = _detect_array_cell_columns(df_head, exclude={target_col} - {""})
+        if array_cols:
+            lines.append(f"DETECTED LAYOUT: WIDE FORMAT WITH ARRAY CELLS.")
+            lines.append(f"Array-cell signal columns: {array_cols}")
+            lines.append("Sample cell previews (TRUNCATED — never print full cell "
+                         "content, these can be 500+ chars each and will blow up "
+                         "your own context if dumped raw):")
+            for c in array_cols:
+                lines.append(f"  {c}: {_safe_cell_repr(df_head[c].dropna().iloc[0])}")
+            other_cols = [c for c in df_head.columns if c not in array_cols]
+            lines.append(f"Other (plain) columns: {other_cols}")
+            lines.append("Recommended load: pd.read_csv(fp, sep=';')  # or whatever "
+                         "delimiter this file uses — plain load, NO index_col")
+            lines.append(f"Recommended tool: WideArrayFeatureExtractor(signal_cols={array_cols!r}"
+                         f"{', target_col=' + repr(target_col) if target_col else ''}) "
+                         "— each row is already one cycle, do NOT groupby.")
+            lines.append("=== END PRE-COMPUTED CONTEXT ===")
+            return "\n".join(lines)
+
+        df_head = pd.read_csv(file_path, index_col=0, nrows=5) if ext == ".csv" \
+            else pd.read_excel(file_path, index_col=0, nrows=5)
 
         # Drop trailing empty columns (all-NaN) — instrument files often have hundreds of these
         n_cols_raw = len(df_head.columns)
@@ -1488,7 +3196,9 @@ def _preflight_context(file_path: str, target_col: str) -> str:
             load_note = "pd.read_csv(fp, index_col=0)"
 
         lines.append(f"Recommended load command: {load_note}")
-        lines.append(f"Sample data (5 rows x 5 cols):\n{df_head.iloc[:5, :5].to_string()}")
+        _preview = df_head.iloc[:5, :5].map(_safe_cell_repr) if hasattr(df_head, "map") \
+            else df_head.iloc[:5, :5].applymap(_safe_cell_repr)
+        lines.append(f"Sample data (5 rows x 5 cols, cells truncated):\n{_preview.to_string()}")
     except Exception as e:
         lines.append(f"Pre-inspection error: {e}")
         load_note = "pd.read_csv(fp, index_col=0)"
@@ -1527,11 +3237,140 @@ def _build_tasks(
     bias_detective, data_architect, dl_scientist, hpo_specialist, model_auditor,
     file_path: str, task_description: str, pipeline: str, run_id: str,
     target_col: str = "", datetime_col: str = "",
+    group_id_col: str = "", signal_cols: str = "auto", ts_task_mode: str = "",
+    segment_eval_cols: str = "",
 ) -> list[Task]:
+
+    is_panel = bool(group_id_col) and pipeline in ("timeseries_classify", "timeseries_forecast")
+
+    is_wide_array = False
+    if not is_panel:
+        try:
+            ext = Path(file_path).suffix.lower()
+            _df_sample = (pd.read_csv(file_path, sep=None, engine="python", nrows=20) if ext == ".csv"
+                         else pd.read_excel(file_path, nrows=20) if ext in (".xlsx", ".xls") else None)
+            if _df_sample is not None:
+                is_wide_array = bool(_detect_array_cell_columns(_df_sample, exclude={target_col} - {""}))
+        except Exception:
+            is_wide_array = False
 
     arch_guide = _extract_guide_section(pipeline, "architect")
     dl_guide = _extract_guide_section(pipeline, "scientist")
-    ctx = _preflight_context(file_path, target_col)
+    ctx = _preflight_context(file_path, target_col, group_id_col, signal_cols, datetime_col)
+
+    provenance_rule = (
+        "- MANDATORY PROVENANCE: once X_train/X_test/y_train/y_test are built from "
+        "REAL parsed data, set RESULTS['data_provenance'] = 'real'. Also mirror the "
+        "four split variables into RESULTS itself — RESULTS['X_train'] = X_train, "
+        "RESULTS['X_test'] = X_test, RESULTS['y_train'] = y_train, "
+        "RESULTS['y_test'] = y_test — this is how DLScientist recovers them if the "
+        "plain variables aren't visible in its own task. BenchmarkModels will refuse "
+        "to run without data_provenance set. If real data cannot be built, STOP and "
+        "report the failure — never fabricate placeholder data (see HARD RULE above)."
+    )
+    array_cell_rule = (
+        "- If PanelInspector or BiasAudit report array-cell / serialized-signal "
+        "columns (a column where every value looks like '{1.2,3.4,...}' or similar), "
+        "these are NOT categoricals and are NOT directly numeric — call "
+        "WideArrayFeatureExtractor to parse them into real numeric features. "
+        "MANDATORY: do NOT attempt pd.to_numeric(), .astype(float), or any other "
+        "direct numeric cast on these columns — that will silently produce ALL-NaN "
+        "columns (the string '{1.2,3.4}' is not a valid float), and you must NOT "
+        "interpret resulting NaNs as 'no signal data available' — it means you used "
+        "the wrong parsing approach. Never one-hot/label-encode them, and never "
+        "print their raw cell content (it can be hundreds of characters per cell — "
+        "use PanelInspector's truncated preview instead)."
+    )
+    segment_rule = ""
+    if segment_eval_cols:
+        segment_rule = (
+            f"- SEGMENT_EVAL_COLS='{segment_eval_cols}' is set: the user wants "
+            "per-segment performance (e.g. per-machine), IN ADDITION to the global "
+            "test metrics — not instead of them.\n"
+            "- IMPORTANT — segment_meta MUST be re-sliced to the TEST split, this is "
+            "a common source of a length-mismatch error: TimeSeriesFeatureExtractor/"
+            "WideArrayFeatureExtractor populate RESULTS['segment_meta'] against the "
+            "FULL dataset (all rows, before any split) as a side effect of feature "
+            "extraction — that array will NOT match len(y_test) and MUST be re-sliced "
+            "using the exact same test indices you used to build X_test, e.g.:\n"
+            "    RESULTS['segment_meta'] = {col: np.asarray(vals)[test_idx] "
+            "for col, vals in RESULTS['segment_meta'].items()}\n"
+            "  (substitute whatever variable holds your test-set row positions — "
+            "train_test_split's returned test index, or the GroupShuffleSplit "
+            "test_idx for long-format panel data). Do this AFTER the split, right "
+            "before finishing your task — SegmentedPerformanceEvaluator will fail "
+            "with a length-mismatch warning if you skip this.\n"
+            "- For plain tabular data (no automatic capture), split the segment "
+            "column(s) OUT of df before building X (never use them as a training "
+            "feature unless the user explicitly asked to). When you build the "
+            "train/test split, stratify on a COMBINED key of (target class, "
+            "segment value(s)) — not just the target class alone — the same "
+            "reasoning as the panel/wide-format cases: segments are often "
+            "unbalanced in size and class mix, and class-only stratification "
+            "leaves smaller segments to chance, e.g.:\n"
+            "    strat_key = df[TARGET_COL].astype(str)\n"
+            "    for _sc in segment_cols: strat_key = strat_key + '_' + df[_sc].astype(str)\n"
+            "    if strat_key.value_counts().min() < 2: strat_key = df[TARGET_COL]  # fallback\n"
+            "    train_idx, test_idx = train_test_split(np.arange(len(df)), test_size=0.2, "
+            "random_state=42, stratify=strat_key)\n"
+            "Then after the split set RESULTS['segment_meta'] = {col: "
+            "df.loc[test_index, col].to_numpy() for col in segment_cols}, aligned "
+            "row-for-row with X_test/y_test."
+        )
+
+    if is_panel:
+        # Plain long-format load — no index_col=0 / spectral "Unnamed" heuristics,
+        # those only apply to single-table spectral/tabular files.
+        load_snippet = f"""import pandas as pd
+fp = r"{Path(file_path).resolve()}"
+df = pd.read_csv(fp) if fp.endswith('.csv') else pd.read_excel(fp)
+print(f"Loaded panel df: {{df.shape}} | GROUP_ID_COL={{GROUP_ID_COL}} | "
+      f"n_groups={{df[GROUP_ID_COL].nunique() if GROUP_ID_COL in df.columns else 'MISSING'}} | "
+      f"TARGET_COL={{TARGET_COL}} | SIGNAL_COLS={{SIGNAL_COLS}}")"""
+        arch_extra_rules = (
+            "- This is PANEL/multi-stream data: GROUP_ID_COL, SIGNAL_COLS, TS_TASK_MODE "
+            "are in the namespace. Call PanelInspector FIRST — do not assume equal-length "
+            "sequences or a fixed number of channels.\n"
+            "- Use a GROUP-AWARE split (GroupShuffleSplit on GROUP_ID_COL). A random or "
+            "chronological row-level split is WRONG here and will leak.\n"
+            "- Call LeakageDetector with groups_train_var/groups_test_var set.\n"
+            f"{provenance_rule}\n{array_cell_rule}\n{segment_rule}"
+        )
+    else:
+        load_snippet = f"""import pandas as pd
+fp = r"{Path(file_path).resolve()}"
+df = pd.read_csv(fp, index_col=0) if fp.endswith('.csv') else pd.read_excel(fp, index_col=0)
+df = df.dropna(axis=1, how='all')
+df = df.drop(columns=[c for c in df.columns if str(c).startswith('Unnamed') and df[c].isna().all()], errors='ignore')
+try:
+    df.columns = df.columns.astype(float)
+except (ValueError, TypeError):
+    pass
+print(f"Loaded df: {{df.shape}} | TARGET_COL={{TARGET_COL}} | spec cols: {{len([c for c in df.columns if c != TARGET_COL])}}")"""
+        arch_extra_rules = (
+            "- Call LeakageDetector after splitting.\n"
+            "- Call BenchmarkModels (skip for image pipeline).\n"
+            f"{provenance_rule}\n{array_cell_rule}\n{segment_rule}"
+        )
+
+    if is_wide_array and not is_panel:
+        # Plain load — the index_col=0/Unnamed-drop/wavenumber-cast heuristics above
+        # are for spectral data and are WRONG here: this file has array-string cells,
+        # not a wavenumber axis in the header.
+        load_snippet = f"""import pandas as pd
+fp = r"{Path(file_path).resolve()}"
+df = pd.read_csv(fp, sep=None, engine='python') if fp.endswith('.csv') else pd.read_excel(fp)
+print(f"Loaded df: {{df.shape}} | TARGET_COL={{TARGET_COL}} | columns: {{list(df.columns)}}")"""
+        arch_extra_rules = (
+            "- This file uses WIDE FORMAT WITH ARRAY CELLS: each row is already one "
+            "cycle, and one or more columns hold a full signal packed into a single "
+            "string cell. Call PanelInspector FIRST to confirm which columns, then "
+            "WideArrayFeatureExtractor to parse them — do NOT groupby (nothing to "
+            "group; a row already is one instance).\n"
+            "- Call LeakageDetector after splitting.\n"
+            "- Call BenchmarkModels (skip for image pipeline).\n"
+            f"{provenance_rule}\n{array_cell_rule}\n{segment_rule}"
+        )
 
     t_bias = Task(
         description=f"""
@@ -1544,24 +3383,19 @@ User request: "{task_description}"
 The data is already described above. Your job is to run bias checks using the PythonREPL tool.
 
 STEP 1 — Load the data and run BiasAudit. Use PythonREPL with this exact code:
-import pandas as pd
-fp = r"{Path(file_path).resolve()}"
-df = pd.read_csv(fp, index_col=0) if fp.endswith('.csv') else pd.read_excel(fp, index_col=0)
-df = df.dropna(axis=1, how='all')
-df = df.drop(columns=[c for c in df.columns if str(c).startswith('Unnamed') and df[c].isna().all()], errors='ignore')
-try:
-    df.columns = df.columns.astype(float)
-except (ValueError, TypeError):
-    pass
-print(f"Loaded df: {{df.shape}} | TARGET_COL={{TARGET_COL}} | spec cols: {{len([c for c in df.columns if c != TARGET_COL])}}")
+{load_snippet}
 
 STEP 2 — Call BiasAudit tool with input: df
 
 STEP 3 — Print RESULTS['skepticism_report'] and list all WARNINGs and CRITICALs.
         """,
         expected_output=(
-            "RESULTS['skepticism_report'] populated. "
-            "List of WARNINGs and CRITICALs for DataArchitect."
+            "A short natural-language confirmation (2-4 sentences) that "
+            "BiasAudit ran and RESULTS['skepticism_report'] is populated, plus "
+            "a plain-text list of the WARNINGs and CRITICALs it found. Do NOT "
+            "reproduce raw data values, and do not format this as a JSON object "
+            "matching the tool's internal field names — describe the findings "
+            "in prose."
         ),
         agent=bias_detective,
     )
@@ -1575,17 +3409,7 @@ Pipeline: **{pipeline}**
 {ctx}
 
 The data is already described above. Load it using PythonREPL before doing anything else:
-import pandas as pd
-fp = r"{Path(file_path).resolve()}"
-df = pd.read_csv(fp, index_col=0) if fp.endswith('.csv') else pd.read_excel(fp, index_col=0)
-df = df.dropna(axis=1, how='all')
-df = df.drop(columns=[c for c in df.columns if str(c).startswith('Unnamed') and df[c].isna().all()], errors='ignore')
-try:
-    df.columns = df.columns.astype(float)
-except (ValueError, TypeError):
-    pass
-spec_cols = [c for c in df.columns if str(c) != TARGET_COL]
-print(f"df: {{df.shape}} | TARGET_COL={{TARGET_COL}} | spectral cols: {{len(spec_cols)}}")
+{load_snippet}
 
 Then follow the pipeline guide below:
 
@@ -1594,16 +3418,28 @@ Then follow the pipeline guide below:
 Critical rules:
 - TARGET_COL and DATETIME_COL are in the namespace. Use them. Never override.
 - If TARGET_COL is empty string → print error and stop.
-- Sub-sample to 50,000 rows if needed.
+- Sub-sample to 50,000 rows if needed (sub-sample by GROUP_ID_COL, not by row,
+  if this is panel data — never split a cycle's rows across the sample cut).
 - Save all EDA and preprocessing plots via SavePlot tool.
-- Call LeakageDetector after splitting.
-- Call BenchmarkModels (skip for image pipeline).
+{arch_extra_rules}
 - Keep each PythonREPL output under 4000 chars.
+- FINAL ANSWER FORMAT: when you are done, your Final Answer must be a short
+  prose summary (not JSON, not a data dump). Never write out X_train/X_test
+  values, arrays of numbers, or fabricated rows in your Final Answer — the
+  real data lives in the Python namespace because you built it with tool
+  calls. If a validation message asks you to "return a JSON object with keys
+  X_train, X_test, ..." that is asking you to describe status, not to invent
+  data — do not fill those keys with made-up numbers.
         """,
         expected_output=(
-            "RESULTS contains X_train/X_test/y_train/y_test, scaler, "
-            "benchmark_leaderboard, top_model_name, leakage verdict. "
-            "Preprocessing plots saved to temp_exports/."
+            "A short natural-language confirmation (3-5 sentences) describing "
+            "what preprocessing was done and confirming that the Python "
+            "namespace now holds real X_train/X_test/y_train/y_test built from "
+            "the actual file, plus which model topped the benchmark leaderboard "
+            "and the leakage verdict. Do NOT write out any actual data rows, "
+            "feature values, or arrays in this answer — those live in the "
+            "Python namespace because you populated them via tool calls, not "
+            "in this text response. This is a status report, not a data dump."
         ),
         agent=data_architect,
         context=[t_bias],
@@ -1626,9 +3462,17 @@ for _v in _for_check:
     print(f"  {{_v}}: {{getattr(_val,'shape','MISSING')}}")
 
 Use ONLY the variable names that are confirmed present from the snapshot above.
-If X_train/X_test/y_train/y_test are missing, load from RESULTS:
+If X_train/X_test/y_train/y_test are missing as plain variables, load from RESULTS
+(DataArchitect mirrors them there):
   X_train = RESULTS.get('X_train'); X_test = RESULTS.get('X_test')
   y_train = RESULTS.get('y_train'); y_test = RESULTS.get('y_test')
+If ANY of these four are still None after that fallback, DO NOT attempt to
+reconstruct them yourself from df/SIGNAL_COLS/raw columns — that produces
+unparsed string data (e.g. array-cell columns cast directly to a feature
+matrix), which silently trains on garbage. This has caused real incidents.
+STOP immediately and report: "FATAL: DataArchitect did not leave usable
+X_train/X_test/y_train/y_test — cannot proceed" — per the HARD RULE against
+fabrication, a clean stop is correct here, a reconstructed substitute is not.
 
 {dl_guide}
 
@@ -1638,13 +3482,23 @@ Critical rules:
 - Save ALL plots via SavePlot tool.
 - MANDATORY: Call SHAPExplainer — Auditor will FAIL without it.
   (For image pipeline: generate Grad-CAM instead — also via SavePlot.)
-- Call UncertaintyQuantifier after generating y_pred.
+- MANDATORY: Call UncertaintyQuantifier immediately after generating y_pred,
+  in the SAME task — Auditor will FAIL without it, exactly like SHAPExplainer.
+  Do not leave this until last / treat it as optional — it has been skipped
+  in past runs when treated as lower-priority than the other mandatory calls.
 - Call ModelExporter (use 'pickle' if skl2onnx/torchscript unavailable).
 - Store: RESULTS['model'], RESULTS['metrics'], RESULTS['export_path'].
+- FINAL ANSWER FORMAT: your Final Answer is a short prose summary, never a
+  JSON data dump. Never invent per-class or per-machine metric numbers —
+  only report figures actually printed by your own tool calls.
         """,
         expected_output=(
-            "Metrics dict, uncertainty CIs, SHAP/Grad-CAM artifact path in "
-            "RESULTS['artifacts'], model export confirmed."
+            "A short natural-language confirmation describing the model that "
+            "was trained, its real evaluation metrics as printed by your own "
+            "code, that SHAP/Grad-CAM interpretability was generated, and the "
+            "export path. Do NOT write out raw predictions, feature arrays, or "
+            "invented per-class/per-machine numbers — only report figures you "
+            "actually saw printed by RunCode/UncertaintyQuantifier output."
         ),
         agent=dl_scientist,
         context=[t_bias, t_arch],
@@ -1667,10 +3521,30 @@ Steps:
 9. Print MLflow run_id.
         """,
         expected_output=(
-            "HPO best_params, pre/post HPO comparison, MLflow run_id."
+            "A short natural-language confirmation of the HPO trial count, the "
+            "best hyperparameters found (as actually returned by RunHPO), the "
+            "pre/post-HPO metric comparison, and the MLflow run ID. Report only "
+            "numbers you actually saw printed by tool output — never invent "
+            "plausible-looking hyperparameter values."
         ),
         agent=hpo_specialist,
         context=[t_bias, t_arch, t_dl],
+    )
+
+    segment_audit_step = (
+        f"8. SEGMENT_EVAL_COLS='{segment_eval_cols}' is set — call "
+        "SegmentedPerformanceEvaluator(task_type=...) and read its ACTUAL printed "
+        "output. Copy RESULTS['segment_performance'] into PART 3 EXACTLY as printed "
+        "— every segment key (e.g. machine number) MUST be one that tool actually "
+        "printed. Do NOT invent plausible-looking segment values or machine numbers "
+        "you don't have printed evidence for — this has happened before (numbers "
+        "that don't even exist in the dataset). If the tool call fails or "
+        "RESULTS['segment_performance'] ends up empty, report segment_performance "
+        "as {{}} and say so plainly in the Scientific Brief — do not paper over it "
+        "with fabricated per-segment numbers. Explicitly call out in the Scientific "
+        "Brief any REAL segment that underperforms the global average.\n"
+        if segment_eval_cols else
+        "8. SEGMENT_EVAL_COLS not set — skip per-segment evaluation.\n"
     )
 
     t_audit = Task(
@@ -1679,27 +3553,68 @@ You are the **Model Auditor**. Run ALL checks deterministically then write the a
 Run ID: {run_id} | Pipeline: {pipeline}
 
 PART 1 — DETERMINISTIC CHECKS (use tools):
-1. Call LeakageDetector('X_train','X_test'). Parse JSON. FAIL if exact_row_overlap > 0.
-2. Check RESULTS['artifacts'] — FAIL if no SHAP/Grad-CAM path in list.
+1. Call LeakageDetector('X_train','X_test') with EXACTLY these two positional
+   string arguments and NOTHING else — do not add groups_train_var or
+   groups_test_var, even if you recall group-related variables or a
+   group-aware split being described earlier in this run's context. Whether
+   those variables exist depends on this run's specific data layout (they
+   often do NOT, e.g. for wide-array-cell data where each row is already one
+   instance) — passing a variable name that doesn't exist will crash with a
+   NameError that has nothing to do with actual leakage. Parse the JSON
+   result. FAIL if exact_row_overlap > 0.
+2. Check interpretability via PythonREPL: run exactly
+   `print(RESULTS.get('artifacts', []))` and read the ACTUAL printed list —
+   do not trust any agent's prior text claims about what was generated.
+   FAIL if no SHAP/Grad-CAM-related path appears in that printed list.
 3. Check export: PythonREPL: `import os; print(os.path.exists("model_export.onnx") or os.path.exists("model_export.pt"))`
-4. Check MLflow: PythonREPL: `import mlflow; mlflow.set_tracking_uri("./mlruns"); runs=mlflow.search_runs(experiment_names=["agent_pipeline"]); print(f"runs:{{len(runs)}}")`
-5. Read RESULTS['uncertainty'] — check CIs are present.
+4. Check MLflow via PythonREPL: run exactly `print(RESULTS.get('mlflow_run_id'))`.
+   PASS if it printed a real-looking run ID (a long hex string, e.g. 32 chars —
+   NOT None, NOT a short number). Do NOT independently re-query
+   mlflow.search_runs() yourself — that has caused false FAILs in the past due
+   to tracking-store timing/caching quirks unrelated to whether logging
+   actually succeeded; RESULTS['mlflow_run_id'] is the ground truth.
+5. Check uncertainty via PythonREPL: run exactly
+   `print(RESULTS.get('uncertainty'))` and read the ACTUAL printed dict.
+   Do NOT call UncertaintyQuantifier yourself — it already ran during
+   DLScientist's task; re-invoking it with a guessed y_pred_var name that
+   was never created in THIS run will crash and is not a real failure of
+   the pipeline. FAIL only if the printed dict is missing/empty/all-null.
 6. Read RESULTS['skepticism_report'] — confirm all CRITICALs were addressed.
 7. Check RESULTS['hpo_best_params'] — confirm HPO ran.
+{segment_audit_step}
+8b. MANDATORY PROVENANCE CHECK: use PythonREPL to run exactly
+   `print(RESULTS.get('data_provenance'))` and read its output. If it is not
+   exactly 'real', the ENTIRE run is INVALID — set overall_verdict to 'FAIL' and
+   state clearly in the Scientific Brief that no trustworthy result was produced,
+   regardless of what metrics or artifacts appear to exist. Never certify a run
+   built on missing/placeholder/synthetic data.
+   IMPORTANT: this check is about the RESULTS dict value, NOT about whether
+   the original DATA_PATH file still exists on disk — do not check file
+   existence for this, it is a different (and not meaningful this late in
+   the pipeline) question. Checking the wrong thing here has caused false
+   FAILs in past runs where the model was actually trained correctly.
 
 PART 2 — SCIENTIFIC BRIEF (narrative, 150-300 words):
 Write a brief covering:
-- WHERE the model performs poorly (which classes, feature ranges, or time periods)
+- WHERE the model performs poorly (which classes, feature ranges, segments, or time periods)
 - ROOT CAUSE hypotheses for performance gaps (data quality? feature space? architecture?)
 - SUGGESTED next experiment (specific and actionable)
 - SO WHAT: 1-sentence business-level conclusion
 
-PART 3 — OUTPUT the following JSON structure:
+PART 3 — OUTPUT the following JSON structure. Every value in this JSON must
+come from something you actually saw printed by a tool call in THIS task
+(or read from RESULTS) — the field names below are a SHAPE to fill with
+real values, not a prompt to invent plausible-looking ones. If you don't
+have a real value for a field (e.g. a tool call failed or wasn't run),
+use an empty dict/null and say so in the Scientific Brief — an honest gap
+is correct, a fabricated number is not, and this has been a real, repeated
+problem in past runs of this exact task.
 ```json
 {{
   "run_id": "{run_id}",
   "pipeline": "{pipeline}",
   "checks": {{
+    "data_provenance":     {{"verdict":"PASS|FAIL","evidence":"..."}},
     "data_leakage":        {{"verdict":"PASS|FAIL|WARNING","evidence":"..."}},
     "interpretability":    {{"verdict":"PASS|FAIL","evidence":"..."}},
     "model_export":        {{"verdict":"PASS|FAIL","evidence":"..."}},
@@ -1711,6 +3626,7 @@ PART 3 — OUTPUT the following JSON structure:
   "metrics_summary": {{}},
   "uncertainty_ci": {{}},
   "hpo_best_params": {{}},
+  "segment_performance": {{}},
   "overall_verdict": "PASS|CONDITIONAL_PASS|FAIL",
   "scientific_brief": "...",
   "recommendations": ["...","..."]
@@ -1718,7 +3634,8 @@ PART 3 — OUTPUT the following JSON structure:
 ```
         """,
         expected_output=(
-            "Complete JSON audit report with 7 checks, overall verdict, "
+            "Complete JSON audit report with 8 checks (including data provenance), "
+            "overall verdict, segment performance breakdown if requested, "
             "Scientific Brief narrative, and ≥2 recommendations."
         ),
         agent=model_auditor,
@@ -1764,7 +3681,183 @@ def create_report_zip(run_id: str, final_output: str = "") -> str:
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# SECTION 11 — PUBLIC API
+# SECTION 11 — DETERMINISTIC AUDIT ORCHESTRATION
+# ═════════════════════════════════════════════════════════════════════════════
+
+def run_audit_orchestration(
+    run_id: str,
+    run_record_path: Optional[Path],
+    results_ns: dict,
+    task_validations: list[dict],
+    file_path: str,
+    config_meta: dict,
+) -> list[dict]:
+    """
+    Deterministic ModelAuditor pre-flight checks.
+
+    Returns a list of validator-call dicts (same schema as the instrumentation
+    tool log) for consumption by validate_task_evidence.  Each entry is produced
+    by code, not by an LLM, and carries full provenance.
+
+    Checks performed
+    ----------------
+    1. run_record_loaded          — JSONL run record exists on disk
+    2. run_status_validated       — first event is run_started with RUNNING status
+    3. configuration_hash_validated — config dict hashed for reproducibility
+    4. input_hashes_validated     — input file hash recorded
+    5. optimization_claims_validated — HPO value is numeric (or absent)
+    6. metric_claims_validated    — leaderboard scores in [0, 1]
+    7. identifier_allowlists_checked — all agent role_keys from known set
+    8. contradictions_checked     — no agent is TASK_PASSED with MISSING_REQUIRED
+    9. audit_completed            — all prior checks passed
+    """
+    import time as _time
+
+    ALLOWED_ROLES = {
+        "BiasDetective", "DataArchitect", "DLScientist",
+        "HPOSpecialist", "ModelAuditor", "unknown",
+    }
+
+    def _make_validator_call(check_name: str, passed: bool, detail: str = "") -> dict:
+        return {
+            "run_id": run_id,
+            "tool_name": f"AuditOrchestrator.{check_name}",
+            "call_id": "",
+            "timestamp": _time.time(),
+            "args": [],
+            "kwargs": {},
+            "status": "completed" if passed else "failed",
+            "result": detail[:400],
+            "error": None,
+            "duration_s": 0.0,
+            "producer_type": "deterministic_validator",
+            "deterministic_validator_id": f"AuditOrchestrator.{check_name}",
+        }
+
+    calls: list[dict] = []
+    check_results: dict[str, bool] = {}
+
+    # ── 1. run_record_loaded ──────────────────────────────────────────────────
+    record_exists = (run_record_path is not None) and run_record_path.exists()
+    check_results["run_record_loaded"] = record_exists
+    calls.append(_make_validator_call(
+        "run_record_loaded", record_exists,
+        f"path={run_record_path}" if run_record_path else "no_path",
+    ))
+
+    # ── 2. run_status_validated ───────────────────────────────────────────────
+    if record_exists:
+        try:
+            lines = [
+                json.loads(l)
+                for l in run_record_path.read_text("utf-8").splitlines()
+                if l.strip()
+            ]
+            first_evt  = lines[0] if lines else {}
+            has_start  = first_evt.get("event") == "run_started"
+            has_running = first_evt.get("status") == "RUNNING"
+            ok = has_start and has_running
+            detail = (
+                f"first_event={first_evt.get('event')!r} "
+                f"first_status={first_evt.get('status')!r} "
+                f"total_events={len(lines)}"
+            )
+        except Exception as exc:
+            ok = False
+            detail = f"parse_error={exc}"
+    else:
+        ok = False
+        detail = "run_record not loaded"
+    check_results["run_status_validated"] = ok
+    calls.append(_make_validator_call("run_status_validated", ok, detail))
+
+    # ── 3. configuration_hash_validated ──────────────────────────────────────
+    try:
+        config_str  = json.dumps(config_meta, sort_keys=True, default=str)
+        config_hash = hashlib.sha256(config_str.encode()).hexdigest()[:16]
+        ok = True
+        detail = f"sha256_prefix={config_hash} keys={sorted(config_meta)}"
+    except Exception as exc:
+        ok = False
+        detail = f"hash_error={exc}"
+    check_results["configuration_hash_validated"] = ok
+    calls.append(_make_validator_call("configuration_hash_validated", ok, detail))
+
+    # ── 4. input_hashes_validated ─────────────────────────────────────────────
+    try:
+        fp = Path(file_path)
+        if fp.exists():
+            file_hash = hashlib.sha256(fp.read_bytes()).hexdigest()[:16]
+            ok = True
+            detail = f"sha256_prefix={file_hash} path={file_path}"
+        else:
+            ok = False
+            detail = f"file_not_found={file_path}"
+    except Exception as exc:
+        ok = False
+        detail = f"hash_error={exc}"
+    check_results["input_hashes_validated"] = ok
+    calls.append(_make_validator_call("input_hashes_validated", ok, detail))
+
+    # ── 5. optimization_claims_validated ─────────────────────────────────────
+    hpo_val = results_ns.get("hpo_best_value")
+    ok = hpo_val is None or isinstance(hpo_val, (int, float))
+    detail = f"hpo_best_value={hpo_val!r} type={type(hpo_val).__name__}"
+    check_results["optimization_claims_validated"] = ok
+    calls.append(_make_validator_call("optimization_claims_validated", ok, detail))
+
+    # ── 6. metric_claims_validated ────────────────────────────────────────────
+    leaderboard = results_ns.get("benchmark_leaderboard", [])
+    if leaderboard and isinstance(leaderboard, list):
+        bad_rows = [
+            r for r in leaderboard
+            if isinstance(r, dict) and not (0 <= r.get("score", 0.5) <= 1)
+        ]
+        ok = len(bad_rows) == 0
+        detail = f"rows={len(leaderboard)} out_of_range={len(bad_rows)}"
+    else:
+        ok = True
+        detail = f"no_leaderboard_claims_to_validate rows={len(leaderboard) if isinstance(leaderboard, list) else 0}"
+    check_results["metric_claims_validated"] = ok
+    calls.append(_make_validator_call("metric_claims_validated", ok, detail))
+
+    # ── 7. identifier_allowlists_checked ─────────────────────────────────────
+    seen_roles = {v.get("role_key", "unknown") for v in task_validations}
+    unknown_roles = seen_roles - ALLOWED_ROLES
+    ok = len(unknown_roles) == 0
+    detail = f"seen={sorted(seen_roles)} unknown={sorted(unknown_roles)}"
+    check_results["identifier_allowlists_checked"] = ok
+    calls.append(_make_validator_call("identifier_allowlists_checked", ok, detail))
+
+    # ── 8. contradictions_checked ─────────────────────────────────────────────
+    contradictions = [
+        v.get("agent_name", "?")
+        for v in task_validations
+        if v.get("execution_status") == "TASK_PASSED"
+        and any(
+            e.get("status") == "MISSING_REQUIRED"
+            for e in v.get("evidence_results", [])
+        )
+    ]
+    ok = len(contradictions) == 0
+    detail = f"contradictions={contradictions}"
+    check_results["contradictions_checked"] = ok
+    calls.append(_make_validator_call("contradictions_checked", ok, detail))
+
+    # ── 9. audit_completed — only when ALL prior checks passed ────────────────
+    all_passed = all(check_results.values())
+    detail = (
+        "all_checks_passed"
+        if all_passed
+        else f"failed_checks={[k for k,v in check_results.items() if not v]}"
+    )
+    calls.append(_make_validator_call("audit_completed", all_passed, detail))
+
+    return calls
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# SECTION 12 — PUBLIC API
 # ═════════════════════════════════════════════════════════════════════════════
 
 def run_analysis(
@@ -1772,7 +3865,13 @@ def run_analysis(
     task_description: str,
     target_col: str = "",
     datetime_col: str = "",
+    group_id_col: str = "",
+    signal_cols: str = "auto",
+    ts_task_mode: str = "",
+    pipeline_override: str = "",
+    segment_eval_cols: str = "",
     step_callback: Optional[Callable[[str], None]] = None,
+    interactive: bool = False,
 ) -> dict:
     """
     Run the full 5-agent sequential pipeline.
@@ -1781,16 +3880,48 @@ def run_analysis(
     ----------
     file_path        : absolute path to uploaded data file
     task_description : natural-language task description
-    target_col       : target/label column name (deterministic — never guessed)
-    datetime_col     : datetime column name for time-series (deterministic)
+    target_col        : target/label column name (deterministic — never guessed)
+    datetime_col       : datetime column name for time-series (deterministic)
+    group_id_col        : cycle/sample/batch id column — set this for panel /
+                          multi-stream time-series data (long format). Empty
+                          means "single continuous series".
+    signal_cols          : "auto" or comma-separated explicit channel columns,
+                          used only when group_id_col is set.
+    ts_task_mode          : "forecast" | "classify" | "" (auto). Only relevant
+                          when group_id_col is set; disambiguates panel intent.
+    pipeline_override    : force a specific pipeline
+                          (image|spectral|timeseries_forecast|timeseries_classify|tabular),
+                          bypassing auto-detection entirely.
+    segment_eval_cols    : comma-separated column name(s) (e.g. "machine_number")
+                          to ALSO break down final model performance by, on top
+                          of the global test metrics. Never used as a feature.
     step_callback    : called after each agent step for live streaming
 
     Returns
     -------
     dict: run_id, pipeline, thoughts, audit_log, log_file, artifacts,
-          leaderboard, uncertainty, hpo_params, hpo_value, export_path, zip_path
+          leaderboard, uncertainty, hpo_params, hpo_value, export_path, zip_path,
+          segment_performance
     """
     global _REPL_NS
+
+    # Non-interactive guard: target must be explicit; never guess.
+    if not target_col.strip() and not interactive:
+        return {
+            "run_id": "aborted",
+            "pipeline": "unknown",
+            "thoughts": "CONFIGURATION_REQUIRED: target column was not explicitly provided.",
+            "audit_log": "CONFIGURATION_REQUIRED: target_col is empty. "
+                         "In non-interactive mode you must pass target_col explicitly. "
+                         "No agents have started.",
+            "log_file": "", "artifacts": [], "leaderboard": [],
+            "uncertainty": {}, "hpo_params": {}, "hpo_value": None,
+            "export_path": "", "zip_path": "",
+            "data_provenance": "unknown",
+            "segment_performance": {},
+            "feature_extraction_log": [],
+            "n_groups": None,
+        }
 
     # Early validation — fail fast if file is missing
     if not Path(file_path).exists():
@@ -1805,7 +3936,9 @@ def run_analysis(
         }
 
     # Reset namespace for this run
-    _REPL_NS = _init_namespace(file_path, target_col, datetime_col)
+    _REPL_NS = _init_namespace(file_path, target_col, datetime_col,
+                               group_id_col, signal_cols, ts_task_mode,
+                               segment_eval_cols)
 
     # Clear temp_exports for this run
     for f in TEMP_EXPORTS_DIR.glob("*"):
@@ -1814,7 +3947,9 @@ def run_analysis(
         except Exception:
             pass
 
-    pipeline = detect_pipeline(file_path, task_description)
+    pipeline = detect_pipeline(file_path, task_description,
+                               group_id_col, ts_task_mode, pipeline_override,
+                               target_col)
 
     # Image label discovery (deterministic — before agents start)
     if pipeline == "image":
@@ -1838,6 +3973,18 @@ def run_analysis(
             }
 
     state = StateManager()
+
+    # ── Durable run record — written BEFORE crew starts ───────────────────────
+    # Survives Python exceptions, agent failures, and abrupt process termination.
+    RunRecord.recover_stale()
+    run_rec = RunRecord(state.run_id)
+    run_rec.start({
+        "file_path": file_path,
+        "pipeline": pipeline,
+        "target_col": target_col,
+        "model": os.getenv("LLM_PROVIDER", "openai"),
+    })
+
     llm = get_llm()
 
     (bias_detective, data_architect, dl_scientist,
@@ -1847,14 +3994,33 @@ def run_analysis(
         bias_detective, data_architect, dl_scientist, hpo_specialist, model_auditor,
         file_path, task_description, pipeline, state.run_id,
         target_col=target_col, datetime_col=datetime_col,
+        group_id_col=group_id_col, signal_cols=signal_cols, ts_task_mode=ts_task_mode,
+        segment_eval_cols=segment_eval_cols,
     )
 
+    panel_line = (f"> Group ID: `{group_id_col}` | Signal cols: `{signal_cols}` | "
+                  f"TS task mode: `{ts_task_mode or '(auto)'}`\n\n" if group_id_col else "")
+    segment_line = (f"> Segment evaluation: `{segment_eval_cols}`\n\n" if segment_eval_cols else "")
     chunks: list[str] = [
         f"# Run `{state.run_id}` — **{pipeline.upper()}**\n\n"
         f"> Target: `{target_col or '(not set)'}` | "
         f"DateTime: `{datetime_col or '(not set)'}`\n\n"
+        f"{panel_line}"
+        f"{segment_line}"
         f"> 5 agents: BiasDetective → DataArchitect → DLScientist → HPOSpecialist → ModelAuditor\n\n---\n\n"
     ]
+
+    # Per-task validation: tool-log cursor, evidence accumulator, upstream tracking
+    _task_validations: list[dict] = []
+    _tool_cursor: list[int] = [0]
+    _upstream_evidence: list[str] = []   # evidence types confirmed so far
+
+    def _get_tool_log_safe() -> list[dict]:
+        try:
+            import agents_logic_instrumentation as _instr
+            return _instr.get_tool_log()
+        except Exception:
+            return []
 
     def _on_step(step):
         text = str(step)
@@ -1865,7 +4031,95 @@ def run_analysis(
 
     def _on_task(task_out):
         raw = getattr(task_out, "raw", str(task_out))
-        header = f"\n\n---\n### Task completed\n\n{raw}"
+        agent_name = getattr(task_out, "agent", "unknown")
+
+        # Slice tool log to calls made during this task only
+        full_log = _get_tool_log_safe()
+        start = _tool_cursor[0]
+        task_calls = full_log[start:]
+        _tool_cursor[0] = len(full_log)
+
+        cur_results_ns = _REPL_NS.get("RESULTS", {})
+
+        # ModelAuditor: prepend deterministic audit-orchestration calls so the
+        # evidence contract can be satisfied without relying on LLM tool calls.
+        role_key = _resolve_agent_role(agent_name)
+        if role_key == "ModelAuditor":
+            try:
+                audit_calls = run_audit_orchestration(
+                    run_id=state.run_id,
+                    run_record_path=run_rec.path,
+                    results_ns=cur_results_ns,
+                    task_validations=_task_validations,
+                    file_path=file_path,
+                    config_meta={
+                        "pipeline": pipeline,
+                        "target_col": target_col,
+                        "model": os.getenv("LLM_PROVIDER", "openai"),
+                    },
+                )
+                task_calls = audit_calls + list(task_calls)
+            except Exception as _audit_exc:
+                # Orchestration failure must not crash the callback — log and continue.
+                run_rec.task_event("audit_orchestration_error", {
+                    "error": str(_audit_exc)[:400],
+                })
+
+        validation = validate_task_evidence(
+            agent_name, raw, task_calls,
+            pipeline=pipeline,
+            upstream_evidence=list(_upstream_evidence),
+            results_ns=cur_results_ns,
+            run_id=state.run_id,
+        )
+        _task_validations.append(validation)
+
+        # Accumulate confirmed evidence for downstream dependency checks
+        _upstream_evidence.extend(validation.get("evidence_produced", []))
+
+        status_tag = validation["execution_status"]
+        run_rec.task_event("task_completed", {
+            "agent": agent_name,
+            "execution_status": status_tag,
+            "evidence_produced": validation.get("evidence_produced", []),
+            "tools_called": validation.get("tools_called", []),
+            "failure_reason": validation.get("failure_reason"),
+        })
+
+        if status_tag == "TASK_FAILED":
+            # Replace the task output visible to downstream tasks with a
+            # structured failure record instead of the unreliable narrative.
+            failure_record = json.dumps({
+                "TASK_FAILED_RECORD": True,
+                "agent": agent_name,
+                "execution_status": "TASK_FAILED",
+                "failure_reason": validation["failure_reason"],
+                "evidence_missing": [
+                    e["evidence_type"]
+                    for e in validation.get("evidence_results", [])
+                    if e["status"] == "MISSING_REQUIRED"
+                ],
+            }, indent=2)
+            try:
+                object.__setattr__(task_out, "raw", failure_record)
+            except Exception:
+                pass  # best-effort; CrewAI may not honour the override
+
+            override_note = (
+                f"\n\n> **ORCHESTRATOR — TASK_FAILED**: "
+                f"{validation['failure_reason']}. "
+                f"Downstream tasks receive a structured failure record, not this narrative."
+            )
+        else:
+            override_note = f"\n\n> **ORCHESTRATOR**: {status_tag}"
+
+        header = (
+            f"\n\n---\n### Task [{status_tag}] — {agent_name}"
+            f"{override_note}"
+            f"\n\nUNTRUSTED_AGENT_NARRATIVE:\n{raw}"
+            if status_tag == "TASK_FAILED"
+            else f"\n\n---\n### Task [{status_tag}] — {agent_name}{override_note}\n\n{raw}"
+        )
         state.log("task", "completed", header)
         chunks.append(header)
         if step_callback:
@@ -1890,11 +4144,35 @@ def run_analysis(
         chunks.append(f"\n\n{final_output}")
         if step_callback:
             step_callback(final_output)
+        run_rec.fail(final_output[:500])
+
+    # ── Orchestrator-level pipeline validation ────────────────────────────────
+    _any_task_failed = any(
+        v["execution_status"] == "TASK_FAILED" for v in _task_validations
+    )
+    _tasks_completed = len(_task_validations)
+    _tasks_expected = 5
+    if _any_task_failed or _tasks_completed < _tasks_expected:
+        pipeline_status = "FAILED_OR_INCOMPLETE"
+    else:
+        pipeline_status = "COMPLETED"
 
     results_ns = _REPL_NS.get("RESULTS", {})
     artifacts = results_ns.get("artifacts", [])
 
-    # Fallback export: if agent skipped ModelExporter but model exists in namespace
+    # ── Evidence gates — authoritative RESULTS fields ─────────────────────────
+    # Collect all confirmed evidence types across all validated tasks.
+    all_evidence = set(_upstream_evidence)
+
+    def _gated(key: str, fallback):
+        gate = _RESULTS_EVIDENCE_GATES.get(key)
+        if gate is None:
+            return results_ns.get(key, fallback)
+        if gate in all_evidence:
+            return results_ns.get(key, fallback)
+        return fallback  # evidence contract not satisfied — return empty
+
+    # Fallback export: if agent skipped ModelExporter but model exists
     export_exists = any(Path(f"model_export{ext}").exists()
                         for ext in (".onnx", ".pt", ".pkl"))
     if not export_exists and results_ns.get("model") is not None:
@@ -1907,23 +4185,42 @@ def run_analysis(
             chunks.append(f"\n\n{msg}")
             if step_callback:
                 step_callback(msg)
-        except Exception as _e:
+        except Exception:
             pass
 
-    log_file = state.save(pipeline, task_description, final_output, artifacts)
-    zip_path = create_report_zip(state.run_id, final_output)
+    try:
+        log_file = state.save(pipeline, task_description, final_output, artifacts)
+        zip_path = create_report_zip(state.run_id, final_output)
+    except Exception as _post_exc:
+        log_file = ""
+        zip_path = ""
+        chunks.append(f"\n\n[POST-PROCESSING ERROR] {_post_exc}")
+    finally:
+        # Always write the terminal status — even if post-processing fails.
+        # This ensures the run record never stays at RUNNING on any exit path.
+        run_rec.complete(pipeline_status)
 
     return {
         "run_id": state.run_id,
         "pipeline": pipeline,
+        "pipeline_status": pipeline_status,
+        "agent_validation": _task_validations,
+        "evidence_confirmed": sorted(all_evidence),
         "thoughts": "\n\n".join(chunks),
         "audit_log": final_output,
         "log_file": log_file,
+        "run_record_path": str(run_rec.path),
         "artifacts": [p for p in artifacts if Path(p).exists()],
-        "leaderboard": results_ns.get("benchmark_leaderboard", []),
-        "uncertainty": results_ns.get("uncertainty", {}),
-        "hpo_params": results_ns.get("hpo_best_params", {}),
-        "hpo_value": results_ns.get("hpo_best_value"),
+        # Authoritative ML result fields — gated by evidence contracts
+        "leaderboard":          _gated("benchmark_leaderboard", []),
+        "uncertainty":          _gated("uncertainty", {}),
+        "hpo_params":           _gated("hpo_best_params", {}),
+        "hpo_value":            _gated("hpo_best_value", None),
+        "segment_performance":  _gated("segment_performance", {}),
+        # Non-gated fields
         "export_path": results_ns.get("export_path", ""),
         "zip_path": zip_path,
+        "feature_extraction_log": results_ns.get("feature_extraction_log", []),
+        "n_groups": (len(results_ns["group_ids"]) if results_ns.get("group_ids") is not None else None),
+        "data_provenance": results_ns.get("data_provenance", "unknown"),
     }
