@@ -200,6 +200,22 @@ def build_evidence_contract(pipeline: str, role_key: str) -> list[dict]:
                 "applicable": True,
                 "depends_on": ["benchmark_completed"],
             },
+            {
+                "evidence_type": "mlflow_logged",
+                "required": True,
+                "producers": ["MLflowLogger"],
+                "applicable": True,
+                "depends_on": ["optimization_completed"],
+            },
+            {
+                # Enforce that the agent actually refitted the model and compared
+                # pre/post-HPO metrics via a PythonREPL call (steps 4-5 in the task).
+                "evidence_type": "hpo_refit_evaluated",
+                "required": True,
+                "producers": ["PythonREPL"],
+                "applicable": True,
+                "depends_on": ["optimization_completed"],
+            },
         ],
         "ModelAuditor": [
             # All entries produced by AuditOrchestrator — deterministic validators
@@ -276,6 +292,25 @@ def build_evidence_contract(pipeline: str, role_key: str) -> list[dict]:
                 "applicable": True,
                 "depends_on": [],
                 "producer_class": "deterministic_validator",
+            },
+            # LLM-driven checks: the auditor MUST call these tools itself.
+            # Without them the LLM narrative is entirely fabricated and the
+            # orchestrator has no real-time evidence the checks ran.
+            {
+                "evidence_type": "llm_leakage_checked",
+                "required": True,
+                "producers": ["LeakageDetector"],
+                "applicable": not is_image,
+                "depends_on": [],
+            },
+            {
+                # At minimum one PythonREPL call is required so the auditor
+                # actually reads RESULTS values rather than inventing them.
+                "evidence_type": "llm_results_inspected",
+                "required": True,
+                "producers": ["PythonREPL"],
+                "applicable": True,
+                "depends_on": [],
             },
         ],
     }
@@ -378,9 +413,27 @@ def validate_task_evidence(
             })
             continue
 
-        # Find the first producer tool/validator that completed
+        # Sentinel strings that indicate a "completed" tool call produced no
+        # real artifact. These must not satisfy evidence even though status=="completed".
+        _FAILED_OUTPUT_SENTINELS: dict[str, list[str]] = {
+            "SHAPExplainer": ["No interpretability artifact generated"],
+        }
+
+        def _call_is_effective(tool_name: str, call: dict) -> bool:
+            """Return False when the tool ran but its output signals failure."""
+            sentinels = _FAILED_OUTPUT_SENTINELS.get(tool_name, [])
+            result_text = str(call.get("result", ""))
+            return not any(s in result_text for s in sentinels)
+
+        # Find the first producer tool/validator that completed AND produced a
+        # real artifact (not a soft-failure disguised as a successful return).
         satisfied_producer = next(
-            (p for p in spec.get("producers", []) if p in called_completed), None
+            (
+                p for p in spec.get("producers", [])
+                if p in called_completed
+                and any(_call_is_effective(p, c) for c in completed_calls[p])
+            ),
+            None,
         )
 
         if satisfied_producer:
@@ -4247,7 +4300,10 @@ Critical rules:
 - torch.manual_seed(42) and np.random.seed(42) before anything.
 - NaN loss retry pattern — 3 attempts, halve lr each time.
 - Save ALL plots via SavePlot tool.
-- MANDATORY: Call SHAPExplainer — Auditor will FAIL without it.
+- MANDATORY: Call SHAPExplainer on the sklearn top_model (stored as top_model
+  or RESULTS['model'] BEFORE replacing it with the PyTorch MLP) — NOT on the
+  PyTorch MLP, which has no predict/feature_importances_ and will produce zero
+  artifact. Pass model_var='top_model'. Auditor will FAIL without a real artifact.
   (For image pipeline: generate Grad-CAM instead — also via SavePlot.)
 - MANDATORY: Call UncertaintyQuantifier immediately after generating y_pred,
   in the SAME task — Auditor will FAIL without it, exactly like SHAPExplainer.
