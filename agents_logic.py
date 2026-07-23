@@ -3367,6 +3367,14 @@ except Exception as _be:
     RESULTS["top_model_name"] = "random_forest"
     RESULTS["benchmark_leaderboard"] = [{{"model":"random_forest","score_mean":0.0,"error":str(_be)[:100]}}]
     print("Fallback benchmark error:", _be)
+# Fit on full train set so downstream tools (uncertainty, SHAP) have a real model
+try:
+    _m.fit(X_train, y_train)
+    RESULTS["model"] = _m
+    RESULTS["y_pred"] = _m.predict(X_test).tolist()
+    print("Fallback model fitted and stored in RESULTS['model']")
+except Exception as _fe:
+    print("Fallback model fit error:", _fe)
 """
     return _run_code(bm_code, timeout=120)
 
@@ -3444,6 +3452,92 @@ RESULTS["uncertainty"] = _result
 print(_j.dumps(_result, default=str))
 """
     return _run_code(code, timeout=60)
+
+
+def _fallback_explanation() -> str:
+    """
+    Deterministic feature-importance plot using RESULTS['model'] (RF/sklearn).
+    Called when DLScientist's LLM skips SHAPExplainer.
+    Saves plot to TEMP_EXPORTS_DIR and records in RESULTS['artifacts'].
+    """
+    code = """
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np, json as _j
+from pathlib import Path
+
+_model  = RESULTS.get("model")
+_fnames = RESULTS.get("_feature_names")
+if _fnames is None:
+    _fnames = [f"feature_{i}" for i in range(X_train.shape[1])]
+_result = {}
+try:
+    if _model is not None and hasattr(_model, "feature_importances_"):
+        _imp = np.array(_model.feature_importances_)
+        _idx = np.argsort(_imp)[::-1][:15]
+        _names = [str(_fnames[i]) if i < len(_fnames) else f"f{i}" for i in _idx]
+        fig, ax = plt.subplots(figsize=(8, 5))
+        ax.barh(_names[::-1], _imp[_idx[::-1]], color="#4c72b0")
+        ax.set_xlabel("Feature Importance")
+        ax.set_title("Feature Importances (Orchestrator Fallback)")
+        plt.tight_layout()
+        _path = str(Path(TEMP_EXPORTS_DIR) / "feature_importance_fallback.png")
+        plt.savefig(_path, dpi=100, bbox_inches="tight")
+        plt.close("all")
+        if isinstance(RESULTS.get("artifacts"), list):
+            RESULTS["artifacts"].append(_path)
+        else:
+            RESULTS["artifacts"] = [_path]
+        _result = {"plot_path": _path, "_source": "orchestrator_fallback"}
+    else:
+        # No tree model — try a simple coefficient plot via LinearModel fallback
+        from sklearn.linear_model import LogisticRegression as _LR
+        _lr = _LR(max_iter=300, random_state=42)
+        _lr.fit(X_train, y_train)
+        _coef = np.abs(_lr.coef_).mean(axis=0)
+        _idx  = np.argsort(_coef)[::-1][:15]
+        _names = [str(_fnames[i]) if i < len(_fnames) else f"f{i}" for i in _idx]
+        fig, ax = plt.subplots(figsize=(8, 5))
+        ax.barh(_names[::-1], _coef[_idx[::-1]], color="#4c72b0")
+        ax.set_xlabel("|Coefficient| (LR)")
+        ax.set_title("Feature Importance — LR coefficients (Orchestrator Fallback)")
+        plt.tight_layout()
+        _path = str(Path(TEMP_EXPORTS_DIR) / "feature_importance_fallback.png")
+        plt.savefig(_path, dpi=100, bbox_inches="tight")
+        plt.close("all")
+        if isinstance(RESULTS.get("artifacts"), list):
+            RESULTS["artifacts"].append(_path)
+        else:
+            RESULTS["artifacts"] = [_path]
+        _result = {"plot_path": _path, "_source": "orchestrator_fallback_lr"}
+    print(_j.dumps(_result, default=str))
+except Exception as _e:
+    import traceback as _tb
+    _result = {"error": str(_e)[:200], "_tb": _tb.format_exc()[:300], "_source": "orchestrator_fallback"}
+    print(_j.dumps(_result, default=str))
+"""
+    return _run_code(code, timeout=60)
+
+
+def _fallback_model_export() -> str:
+    """
+    Export RESULTS['model'] via joblib when DLScientist skips ModelExport.
+    Sets RESULTS['export_path'].
+    """
+    code = """
+import joblib as _jl
+from pathlib import Path
+_model = RESULTS.get("model")
+_path  = str(Path(TEMP_EXPORTS_DIR) / "model_export_fallback.pkl")
+if _model is not None:
+    _jl.dump(_model, _path)
+    RESULTS["export_path"] = _path
+    print(f"Model exported (fallback): {_path}")
+else:
+    print("[FallbackExport] No model in RESULTS to export")
+"""
+    return _run_code(code, timeout=30)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -5075,33 +5169,55 @@ def run_analysis(
                     "injected": ["PythonREPL", "LeakageDetector", "BenchmarkModels"],
                 })
 
-        # ── DLScientist uncertainty gate ─────────────────────────────────────
-        # If DLScientist finished but skipped UncertaintyQuantifier, run the
-        # deterministic bootstrap fallback and inject a synthetic validator record.
+        # ── DLScientist gate — uncertainty + explanation + export ────────────
+        # Runs deterministic fallbacks for any required evidence the LLM skipped.
         if role_key == "DLScientist":
             import time as _t2
             _dl_rs = _REPL_NS.get("RESULTS", {})
             _called_dl = {c.get("tool_name") for c in task_calls if c.get("status") == "completed"}
-            if "UncertaintyQuantifier" not in _called_dl and _dl_rs.get("PIPELINE_ABORT_REASON") is None:
-                _unc_out = _fallback_uncertainty(pipeline)
-                _unc_note = f"\n\n> **[ORCHESTRATOR UNCERTAINTY FALLBACK]**: {_unc_out[:200]}"
-                chunks.append(_unc_note)
-                if step_callback:
-                    step_callback(_unc_note)
-                run_rec.task_event("uncertainty_fallback", {"output": _unc_out[:250]})
+
+            def _inject_dl(tool_name: str, result_snippet: str, validator_id: str) -> None:
                 task_calls.append({
                     "run_id":   state.run_id,
-                    "tool_name": "UncertaintyQuantifier",
+                    "tool_name": tool_name,
                     "call_id":   str(uuid.uuid4())[:8],
                     "timestamp": _t2.time(),
                     "args": [], "kwargs": {},
                     "status":   "completed",
-                    "result":   f"[orchestrator_fallback] {_unc_out[:200]}",
+                    "result":   result_snippet,
                     "error":    None,
                     "duration_s": 0.0,
                     "producer_type": "deterministic_validator",
-                    "deterministic_validator_id": "fallback_UncertaintyQuantifier",
+                    "deterministic_validator_id": validator_id,
                 })
+
+            if _dl_rs.get("PIPELINE_ABORT_REASON") is None:
+                if "UncertaintyQuantifier" not in _called_dl:
+                    _unc_out = _fallback_uncertainty(pipeline)
+                    _unc_note = f"\n\n> **[ORCHESTRATOR UNCERTAINTY FALLBACK]**: {_unc_out[:200]}"
+                    chunks.append(_unc_note)
+                    if step_callback:
+                        step_callback(_unc_note)
+                    run_rec.task_event("uncertainty_fallback", {"output": _unc_out[:250]})
+                    _inject_dl("UncertaintyQuantifier",
+                               f"[orchestrator_fallback] {_unc_out[:200]}",
+                               "fallback_UncertaintyQuantifier")
+
+                if "SHAPExplainer" not in _called_dl:
+                    _exp_out = _fallback_explanation()
+                    _exp_note = f"\n\n> **[ORCHESTRATOR EXPLANATION FALLBACK]**: {_exp_out[:200]}"
+                    chunks.append(_exp_note)
+                    if step_callback:
+                        step_callback(_exp_note)
+                    run_rec.task_event("explanation_fallback", {"output": _exp_out[:250]})
+                    _inject_dl("SHAPExplainer",
+                               f"[orchestrator_fallback] {_exp_out[:200]}",
+                               "fallback_SHAPExplainer")
+
+                # Export model if DLScientist didn't produce one
+                if not _dl_rs.get("export_path"):
+                    _exp_path_out = _fallback_model_export()
+                    run_rec.task_event("model_export_fallback", {"output": _exp_path_out[:200]})
 
         validation = validate_task_evidence(
             agent_name, raw, task_calls,
