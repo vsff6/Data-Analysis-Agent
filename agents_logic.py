@@ -975,14 +975,30 @@ def file_inspector_tool(file_path: str) -> str:
     Inspect a data file and return metadata (shape, dtypes, sample, stats).
     Does NOT load all rows into memory. Supports CSV, Excel, images, delimited text.
     """
-    path = Path(file_path)
+    # Guard: catch the common mistake of passing the variable name as a literal string
+    if file_path.strip() in ("DATA_PATH", "$DATA_PATH", "${DATA_PATH}"):
+        actual = _REPL_NS.get("DATA_PATH", "NOT_SET")
+        return (
+            f"[FileInspector PROGRAMMER_ERROR] Received the literal string {file_path!r} "
+            f"as file_path — you must pass the VALUE of DATA_PATH, not its name.\n"
+            f"Current DATA_PATH = {actual!r}\n"
+            f"Correct usage inside PythonREPL: pass the path string directly, or use "
+            f"file_inspector(file_path=DATA_PATH) at the tool-call level."
+        )
+    path = Path(file_path).expanduser().resolve()
     if not path.exists():
-        return f"[FileInspector] File not found: {file_path}"
+        actual = _REPL_NS.get("DATA_PATH", "NOT_SET")
+        return (
+            f"[FileInspector] File not found.\n"
+            f"  Received:  {file_path!r}\n"
+            f"  Resolved:  {path}\n"
+            f"  DATA_PATH: {actual!r}"
+        )
     ext = path.suffix.lower()
     try:
         if ext in (".png", ".jpg", ".jpeg", ".bmp", ".tiff", ".gif"):
             from PIL import Image as PILImage
-            img = PILImage.open(file_path)
+            img = PILImage.open(str(path))
             arr = np.array(img)
             return (f"Image: {path.name} | Format:{img.format} | Mode:{img.mode} "
                     f"| Size(WxH):{img.size} | Array:{arr.shape} "
@@ -2000,25 +2016,33 @@ if _nan_frac > 0.5:
         "then use the correct feature-extraction tool for that layout."
     )
 _task = "{task_type}"
-_scoring = "roc_auc" if _task=="classification" else "neg_root_mean_squared_error"
+_n_classes = int(len(np.unique(y_train)))
+if _task=="classification":
+    _scoring = "roc_auc" if _n_classes == 2 else "accuracy"
+else:
+    _scoring = "neg_root_mean_squared_error"
 _candidates = {{}}
 if _task=="classification":
     from sklearn.linear_model import LogisticRegression
     from sklearn.ensemble import RandomForestClassifier,GradientBoostingClassifier
     from sklearn.svm import SVC
+    _mc = "multinomial" if _n_classes > 2 else "auto"
     _candidates = {{
-        "logistic_regression": LogisticRegression(max_iter=1000,random_state=42),
+        "logistic_regression": LogisticRegression(max_iter=2000,random_state=42,multi_class=_mc,solver="lbfgs"),
         "random_forest": RandomForestClassifier(n_estimators=100,n_jobs=-1,random_state=42),
         "gradient_boosting": GradientBoostingClassifier(n_estimators=100,random_state=42),
-        "svm_rbf": SVC(kernel="rbf",probability=True,random_state=42),
+        "svm_rbf": SVC(kernel="rbf",probability=True,random_state=42,decision_function_shape="ovr"),
     }}
     try:
         from xgboost import XGBClassifier
-        _candidates["xgboost"] = XGBClassifier(n_estimators=100,eval_metric="logloss",random_state=42,verbosity=0)
+        _xgb_metric = "mlogloss" if _n_classes > 2 else "logloss"
+        _xgb_obj = "multi:softprob" if _n_classes > 2 else "binary:logistic"
+        _candidates["xgboost"] = XGBClassifier(n_estimators=100,eval_metric=_xgb_metric,objective=_xgb_obj,num_class=_n_classes if _n_classes>2 else None,random_state=42,verbosity=0)
     except ImportError: pass
     try:
         from lightgbm import LGBMClassifier
-        _candidates["lightgbm"] = LGBMClassifier(n_estimators=100,verbose=-1,random_state=42)
+        _lgb_obj = "multiclass" if _n_classes > 2 else "binary"
+        _candidates["lightgbm"] = LGBMClassifier(n_estimators=100,verbose=-1,random_state=42,objective=_lgb_obj,num_class=_n_classes if _n_classes>2 else 1)
     except ImportError: pass
 else:
     from sklearn.linear_model import Ridge,Lasso
@@ -3199,6 +3223,155 @@ class StateManager:
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+# SECTION 7b — DETERMINISTIC PREPROCESSING FALLBACK
+# ═════════════════════════════════════════════════════════════════════════════
+
+def _deterministic_preprocess(file_path: str, target_col: str, pipeline: str) -> str:
+    """
+    Deterministic fallback that runs when DataArchitect's LLM fails to produce splits.
+    Directly populates _REPL_NS with real X_train/X_test/y_train/y_test and
+    sets data_provenance = 'real'.  BenchmarkModels is then run via _run_code
+    if top_model_name is still absent.
+
+    Returns a one-line status string (starts with '[FALLBACK OK]' on success,
+    '[FALLBACK ERROR]' on failure).
+    """
+    try:
+        import pandas as _pd
+        import numpy as _np
+        from sklearn.model_selection import train_test_split as _tts
+        from sklearn.preprocessing import LabelEncoder as _LE, StandardScaler as _SS
+        from sklearn.impute import SimpleImputer as _SI
+
+        ext = Path(file_path).suffix.lower()
+        if ext == ".csv":
+            _df = _pd.read_csv(file_path)
+        elif ext in (".xlsx", ".xls"):
+            _df = _pd.read_excel(file_path)
+        else:
+            return f"[FALLBACK ERROR] Unsupported extension: {ext}"
+
+        # Recover target column — try without and with index_col=0
+        if target_col not in _df.columns:
+            try:
+                _df2 = (_pd.read_csv(file_path, index_col=0) if ext == ".csv"
+                        else _pd.read_excel(file_path, index_col=0))
+                if target_col in _df2.columns:
+                    _df = _df2
+            except Exception:
+                pass
+
+        if target_col not in _df.columns:
+            return (f"[FALLBACK ERROR] Target column {target_col!r} not found. "
+                    f"Available: {list(_df.columns[:10])}")
+
+        _df = _df.dropna(axis=1, how="all")
+        _y_raw = _df[target_col].values
+        _X_df = _df.drop(columns=[target_col]).select_dtypes(include=[_np.number])
+
+        if _X_df.shape[1] == 0:
+            return (f"[FALLBACK ERROR] No numeric feature columns after removing "
+                    f"{target_col!r}. Columns: {list(_df.columns)}")
+
+        _X = _SI(strategy="mean").fit_transform(_X_df)
+
+        # Determine classification vs regression
+        _is_clf = (
+            "classif" in pipeline.lower()
+            or "spectral" in pipeline.lower()
+            or _df[target_col].dtype == object
+            or _df[target_col].nunique() <= 30
+        )
+
+        _le: Optional[object] = None
+        _y = _np.array(_y_raw)
+        if _is_clf:
+            _le = _LE()
+            _y = _le.fit_transform(_y)
+            _n_cls = int(len(_le.classes_))
+        else:
+            _y = _y.astype(float)
+            _n_cls = 0
+
+        # Stratified split for classification (min 2 samples per class required)
+        _stratify = None
+        if _is_clf:
+            _vc = _pd.Series(_y).value_counts()
+            if _vc.min() >= 2:
+                _stratify = _y
+
+        _X_tr, _X_te, _y_tr, _y_te = _tts(
+            _X, _y, test_size=0.2, random_state=42, stratify=_stratify
+        )
+
+        # Fit scaler on train only
+        _sc = _SS()
+        _X_tr = _sc.fit_transform(_X_tr)
+        _X_te = _sc.transform(_X_te)
+
+        # Inject into shared REPL namespace
+        ns = _REPL_NS
+        ns["X_train"] = _X_tr
+        ns["X_test"]  = _X_te
+        ns["y_train"] = _y_tr
+        ns["y_test"]  = _y_te
+        r = ns.setdefault("RESULTS", {})
+        r.update({
+            "X_train": _X_tr, "X_test": _X_te,
+            "y_train": _y_tr, "y_test": _y_te,
+            "data_provenance": "real",
+            "_scaler": _sc,
+            "_feature_names": list(_X_df.columns),
+        })
+        if _le is not None:
+            r["label_classes"]  = list(_le.classes_)
+            r["n_classes"]       = _n_cls
+            r["_label_encoder"] = _le
+
+        _cls_note = f" | classes={list(_le.classes_)}" if _le else ""
+        return (
+            f"[FALLBACK OK] X_train:{_X_tr.shape} X_test:{_X_te.shape} "
+            f"y_train:{_y_tr.shape} y_test:{_y_te.shape}{_cls_note}"
+        )
+
+    except Exception as _exc:
+        import traceback as _tb
+        return f"[FALLBACK ERROR] {_exc}\n{_tb.format_exc()[:400]}"
+
+
+def _fallback_benchmark(pipeline: str) -> str:
+    """
+    Run a minimal BenchmarkModels equivalent after the deterministic fallback,
+    so top_model_name is populated before DLScientist starts.
+    """
+    _is_clf = any(x in pipeline.lower() for x in ("classif", "spectral", "tabular"))
+    _task_type = "classification" if _is_clf else "regression"
+    bm_code = f"""
+import numpy as _np
+from sklearn.model_selection import cross_val_score as _cvs
+_n_cls = int(len(_np.unique(y_train)))
+_sc = "roc_auc" if _n_cls == 2 else "accuracy"
+_task = "{_task_type}"
+if _task == "classification":
+    from sklearn.ensemble import RandomForestClassifier as _RFC
+    _m = _RFC(n_estimators=50, random_state=42, n_jobs=-1)
+else:
+    from sklearn.ensemble import RandomForestRegressor as _RFR
+    _m = _RFR(n_estimators=50, random_state=42, n_jobs=-1)
+try:
+    _s = _cvs(_m, X_train, y_train, cv=min(5,max(2,_n_cls)), scoring=_sc, n_jobs=-1)
+    RESULTS["top_model_name"] = "random_forest"
+    RESULTS["benchmark_leaderboard"] = [{{"model":"random_forest","score_mean":round(float(_s.mean()),4),"metric":_sc}}]
+    print("Fallback benchmark: random_forest", round(float(_s.mean()),4))
+except Exception as _be:
+    RESULTS["top_model_name"] = "random_forest"
+    RESULTS["benchmark_leaderboard"] = [{{"model":"random_forest","score_mean":0.0,"error":str(_be)[:100]}}]
+    print("Fallback benchmark error:", _be)
+"""
+    return _run_code(bm_code, timeout=120)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 # SECTION 8 — AGENT FACTORY  (5 agents)
 # ═════════════════════════════════════════════════════════════════════════════
 
@@ -3648,14 +3821,26 @@ print(f"Loaded panel df: {{df.shape}} | GROUP_ID_COL={{GROUP_ID_COL}} | "
     else:
         load_snippet = f"""import pandas as pd
 fp = r"{Path(file_path).resolve()}"
-df = pd.read_csv(fp, index_col=0) if fp.endswith('.csv') else pd.read_excel(fp, index_col=0)
+# Load without index_col first so TARGET_COL is available as a column
+df = pd.read_csv(fp) if fp.endswith('.csv') else pd.read_excel(fp)
 df = df.dropna(axis=1, how='all')
 df = df.drop(columns=[c for c in df.columns if str(c).startswith('Unnamed') and df[c].isna().all()], errors='ignore')
-try:
-    df.columns = df.columns.astype(float)
-except (ValueError, TypeError):
-    pass
-print(f"Loaded df: {{df.shape}} | TARGET_COL={{TARGET_COL}} | spec cols: {{len([c for c in df.columns if c != TARGET_COL])}}")"""
+# Spectral heuristic: if TARGET_COL is absent, try index_col=0 (wavenumber axis in first col)
+if TARGET_COL and TARGET_COL not in df.columns:
+    try:
+        _df2 = pd.read_csv(fp, index_col=0) if fp.endswith('.csv') else pd.read_excel(fp, index_col=0)
+        if TARGET_COL in _df2.columns:
+            df = _df2  # index was a row-number column, not a feature
+        else:
+            try:
+                df.columns = df.columns.astype(float)  # wavenumber axis
+            except (ValueError, TypeError):
+                pass
+    except Exception:
+        pass
+print(f"Loaded df: {{df.shape}} | TARGET_COL={{TARGET_COL}} | cols: {{list(df.columns[:8])}}")
+assert TARGET_COL in df.columns, f"TARGET_COL {{TARGET_COL!r}} not found. Available: {{list(df.columns)}}"
+"""
         arch_extra_rules = (
             "- Call LeakageDetector after splitting.\n"
             "- Call BenchmarkModels (skip for image pipeline).\n"
@@ -3758,11 +3943,30 @@ Critical rules:
         description=f"""
 You are the **DL Scientist**. Pipeline: **{pipeline}** | Request: "{task_description}"
 
-MANDATORY FIRST ACTION — call PythonREPL to discover what DataArchitect produced:
+STEP 0 — PIPELINE ABORT CHECK (execute this PythonREPL block FIRST):
+_abort = RESULTS.get('PIPELINE_ABORT_REASON')
+print('PIPELINE_ABORT_REASON:', _abort)
+
+If the printed value is NOT None your ONLY action is to return this Final Answer (verbatim):
+  "PIPELINE ABORTED: DataArchitect prerequisite gate failed — " + str(_abort)
+Do not call any other tool. Do not write any modeling code. Stop immediately.
+
+If _abort IS None, continue with the steps below.
+
+MANDATORY NEXT ACTION — call PythonREPL to discover what DataArchitect produced:
 import numpy as np
-_ns_vars = {{k: getattr(v, 'shape', type(v).__name__) for k, v in globals().items()
-             if not k.startswith('_') and k not in ('pd','np','plt','torch','nn','optim')
-             and k == k.upper() or k in ('X_train','X_test','y_train','y_test','df')}}
+_ns_vars = {{
+    k: getattr(v, "shape", type(v).__name__)
+    for k, v in globals().items()
+    if (
+        (
+            not k.startswith("_")
+            and k not in ("pd", "np", "plt", "torch", "nn", "optim")
+            and k == k.upper()
+        )
+        or k in ("X_train", "X_test", "y_train", "y_test", "df")
+    )
+}}
 print("Namespace snapshot:", _ns_vars)
 print("RESULTS keys:", list(RESULTS.keys()))
 _for_check = ['X_train','X_test','y_train','y_test']
@@ -3817,6 +4021,17 @@ Critical rules:
         description=f"""
 You are the **HPO Specialist**. Optimise the top model from the benchmark.
 Pipeline: **{pipeline}** | Run ID: {run_id}
+
+STEP 0 — PIPELINE ABORT CHECK (execute this PythonREPL block FIRST):
+_abort = RESULTS.get('PIPELINE_ABORT_REASON')
+_top = RESULTS.get('top_model_name')
+print('PIPELINE_ABORT_REASON:', _abort, '| top_model_name:', _top)
+
+If _abort is NOT None OR _top is None: return Final Answer:
+  "HPO SKIPPED: prerequisite not met — " + str(_abort or "top_model_name missing")
+Do not call RunHPO or MLflowLogger. Stop immediately.
+
+If both checks pass, proceed:
 
 Steps:
 1. Read RESULTS['top_model_name'] and infer task_type (classification/regression).
@@ -4551,12 +4766,27 @@ def run_analysis(
 
     state = StateManager()
 
+    # ── Run-scoped workspace — keeps input file alive for the full run ─────────
+    _run_ws    = TEMP_EXPORTS_DIR / f"run_{state.run_id}"
+    _input_dir = _run_ws / "input"
+    _run_ws.mkdir(parents=True, exist_ok=True)
+    _input_dir.mkdir(exist_ok=True)
+    _src_ext = Path(file_path).suffix or ".csv"
+    _scoped_fp = _input_dir / f"source{_src_ext}"
+    try:
+        shutil.copy2(file_path, str(_scoped_fp))
+        _effective_file_path = str(_scoped_fp.resolve())
+    except Exception:
+        _effective_file_path = str(Path(file_path).resolve())
+    # Update DATA_PATH in the already-initialised REPL namespace
+    _REPL_NS["DATA_PATH"] = _effective_file_path
+
     # ── Durable run record — written BEFORE crew starts ───────────────────────
     # Survives Python exceptions, agent failures, and abrupt process termination.
     RunRecord.recover_stale()
     run_rec = RunRecord(state.run_id)
     run_rec.start({
-        "file_path": file_path,
+        "file_path": _effective_file_path,
         "pipeline": pipeline,
         "target_col": target_col,
         "model": os.getenv("LLM_PROVIDER", "openai"),
@@ -4569,7 +4799,7 @@ def run_analysis(
 
     tasks = _build_tasks(
         bias_detective, data_architect, dl_scientist, hpo_specialist, model_auditor,
-        file_path, task_description, pipeline, state.run_id,
+        _effective_file_path, task_description, pipeline, state.run_id,
         target_col=target_col, datetime_col=datetime_col,
         group_id_col=group_id_col, signal_cols=signal_cols, ts_task_mode=ts_task_mode,
         segment_eval_cols=segment_eval_cols,
@@ -4628,7 +4858,7 @@ def run_analysis(
                     run_record_path=run_rec.path,
                     results_ns=cur_results_ns,
                     task_validations=_task_validations,
-                    file_path=file_path,
+                    file_path=_effective_file_path,
                     config_meta={
                         "pipeline": pipeline,
                         "target_col": target_col,
@@ -4641,6 +4871,61 @@ def run_analysis(
                 run_rec.task_event("audit_orchestration_error", {
                     "error": str(_audit_exc)[:400],
                 })
+
+        # ── DataArchitect prerequisite gate ──────────────────────────────────
+        # Runs AFTER DataArchitect's task completes and BEFORE DLScientist starts.
+        # If splits are missing, runs the deterministic fallback.
+        # If still missing, injects PIPELINE_ABORT_REASON so downstream agents
+        # detect it and exit immediately without doing work.
+        if role_key == "DataArchitect":
+            _rs = _REPL_NS.get("RESULTS", {})
+            _prereq = ["X_train", "X_test", "y_train", "y_test"]
+            _missing = [k for k in _prereq if _rs.get(k) is None]
+            _prov_ok = _rs.get("data_provenance") == "real"
+
+            if _missing or not _prov_ok:
+                _fb_msg = _deterministic_preprocess(
+                    _effective_file_path, target_col, pipeline
+                )
+                _rs2 = _REPL_NS.get("RESULTS", {})
+                _still_missing = [k for k in _prereq if _rs2.get(k) is None]
+                _gate_note: str
+                if _still_missing or _rs2.get("data_provenance") != "real":
+                    _abort_reason = (
+                        f"DataArchitect did not produce {_still_missing}; "
+                        f"deterministic fallback also failed: {_fb_msg[:250]}"
+                    )
+                    _REPL_NS.setdefault("RESULTS", {})["PIPELINE_ABORT_REASON"] = (
+                        _abort_reason
+                    )
+                    _gate_note = (
+                        f"\n\n> **[ORCHESTRATOR GATE FAILED]**: {_abort_reason}"
+                    )
+                    run_rec.task_event("prerequisite_gate", {"status": "FAILED",
+                                       "reason": _abort_reason})
+                else:
+                    _gate_note = (
+                        f"\n\n> **[ORCHESTRATOR GATE: FALLBACK OK]**: {_fb_msg[:250]}"
+                    )
+                    run_rec.task_event("prerequisite_gate",
+                                       {"status": "FALLBACK_OK", "msg": _fb_msg[:250]})
+                chunks.append(_gate_note)
+                if step_callback:
+                    step_callback(_gate_note)
+
+            # Ensure top_model_name is set (run fallback benchmark if needed)
+            _rs3 = _REPL_NS.get("RESULTS", {})
+            if (
+                _rs3.get("top_model_name") is None
+                and _rs3.get("data_provenance") == "real"
+                and _rs3.get("PIPELINE_ABORT_REASON") is None
+            ):
+                _bm_out = _fallback_benchmark(pipeline)
+                _bm_note = f"\n\n> **[ORCHESTRATOR BENCHMARK FALLBACK]**: {_bm_out[:200]}"
+                chunks.append(_bm_note)
+                if step_callback:
+                    step_callback(_bm_note)
+                run_rec.task_event("benchmark_fallback", {"output": _bm_out[:250]})
 
         validation = validate_task_evidence(
             agent_name, raw, task_calls,
