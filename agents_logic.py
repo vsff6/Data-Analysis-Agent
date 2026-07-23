@@ -3721,6 +3721,7 @@ def _build_tasks(
     target_col: str = "", datetime_col: str = "",
     group_id_col: str = "", signal_cols: str = "auto", ts_task_mode: str = "",
     segment_eval_cols: str = "",
+    prerun_ok: bool = False,
 ) -> list[Task]:
 
     is_panel = bool(group_id_col) and pipeline in ("timeseries_classify", "timeseries_forecast")
@@ -3894,12 +3895,22 @@ STEP 3 — Print RESULTS['skepticism_report'] and list all WARNINGs and CRITICAL
         agent=bias_detective,
     )
 
+    _prerun_preamble = (
+        f"\n\n> **ORCHESTRATOR NOTE — SPLITS PRE-COMPUTED**: The deterministic "
+        f"preprocessor ran before this task. X_train, X_test, y_train, y_test "
+        f"are already in the Python namespace (check with `print(X_train.shape)`)."
+        f" RESULTS['data_provenance'] == 'real' and top_model_name is set. "
+        f"Skip the split/train-test code — go directly to LeakageDetector, "
+        f"then BenchmarkModels (to confirm/override the prerun result), then "
+        f"report your Final Answer.\n"
+    ) if prerun_ok else ""
+
     t_arch = Task(
         description=f"""
 You are the **Data Architect**.
 User request: "{task_description}"
 Pipeline: **{pipeline}**
-
+{_prerun_preamble}
 {ctx}
 
 The data is already described above. Load it using PythonREPL before doing anything else:
@@ -4789,6 +4800,19 @@ def run_analysis(
     # Update DATA_PATH in the already-initialised REPL namespace
     _REPL_NS["DATA_PATH"] = _effective_file_path
 
+    # ── Proactive deterministic preprocessing (non-image pipelines only) ────────
+    # Run before the crew so DataArchitect finds real splits already in _REPL_NS.
+    # This keeps DataArchitect's LLM task short (validate/report vs compute),
+    # reducing LLM None-response errors on complex prompts.
+    _prerun_ok = False
+    if pipeline not in ("image", "image_auto") and target_col.strip():
+        _pre_fb = _deterministic_preprocess(_effective_file_path, target_col, pipeline)
+        _REPL_NS.setdefault("RESULTS", {})["_prerun_fallback"] = _pre_fb
+        if _pre_fb.startswith("[FALLBACK OK]"):
+            _prerun_ok = True
+            _pre_bm = _fallback_benchmark(pipeline)
+            _REPL_NS["RESULTS"]["_prerun_benchmark"] = _pre_bm
+
     # ── Durable run record — written BEFORE crew starts ───────────────────────
     # Survives Python exceptions, agent failures, and abrupt process termination.
     RunRecord.recover_stale()
@@ -4811,6 +4835,7 @@ def run_analysis(
         target_col=target_col, datetime_col=datetime_col,
         group_id_col=group_id_col, signal_cols=signal_cols, ts_task_mode=ts_task_mode,
         segment_eval_cols=segment_eval_cols,
+        prerun_ok=_prerun_ok,
     )
 
     panel_line = (f"> Group ID: `{group_id_col}` | Signal cols: `{signal_cols}` | "
