@@ -32,6 +32,15 @@ from agents_logic import (
     run_analysis,
 )
 
+# Wrap every registered tool's .run() so the evidence-contract validator
+# can see which tools were called during each agent task.
+try:
+    import agents_logic_instrumentation as _instr
+    _instr.instrument_all_tools()
+except Exception as _e:
+    import warnings
+    warnings.warn(f"[HMI] Could not instrument tools (evidence contracts will fail): {_e}")
+
 # ═════════════════════════════════════════════════════════════════════════════
 # CONSTANTS
 # ═════════════════════════════════════════════════════════════════════════════

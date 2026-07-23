@@ -4684,6 +4684,14 @@ def run_analysis(
     """
     global _REPL_NS
 
+    # Ensure tool instrumentation is active regardless of entry point (HMI, CLI, tests).
+    # Idempotent — wrapping an already-wrapped tool is a no-op.
+    try:
+        import agents_logic_instrumentation as _instr_boot
+        _instr_boot.instrument_all_tools()
+    except Exception:
+        pass  # instrumentation failure must never block the pipeline
+
     # Detect pipeline early so image_auto can bypass the target_col guard
     _early_pipeline = detect_pipeline(file_path, task_description,
                                       group_id_col, ts_task_mode,
@@ -5007,6 +5015,24 @@ def run_analysis(
         if step_callback:
             step_callback(final_output)
         run_rec.fail(final_output[:500])
+
+        # If the crew crashed before DataArchitect ran (e.g. BiasDetective retry
+        # exhaustion), run the deterministic fallback here so downstream result
+        # extraction still has real splits available.
+        _rs_crash = _REPL_NS.get("RESULTS", {})
+        if _rs_crash.get("data_provenance") != "real":
+            _crash_fb = _deterministic_preprocess(_effective_file_path, target_col, pipeline)
+            _crash_note = f"\n\n> **[CRASH RECOVERY FALLBACK]**: {_crash_fb[:250]}"
+            chunks.append(_crash_note)
+            if step_callback:
+                step_callback(_crash_note)
+            _rs_crash2 = _REPL_NS.get("RESULTS", {})
+            if (_rs_crash2.get("data_provenance") == "real"
+                    and _rs_crash2.get("top_model_name") is None):
+                _crash_bm = _fallback_benchmark(pipeline)
+                chunks.append(f"\n\n> **[CRASH RECOVERY BENCHMARK]**: {_crash_bm[:200]}")
+                if step_callback:
+                    step_callback(f"> [CRASH RECOVERY BENCHMARK]: {_crash_bm[:200]}")
 
     # ── Orchestrator-level pipeline validation ────────────────────────────────
     _any_task_failed = any(
